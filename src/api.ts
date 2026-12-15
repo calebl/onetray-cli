@@ -315,7 +315,8 @@ function eventsPage(v: Json, after: number): EventsPage | null {
 }
 
 function isWhoami(v: Json): v is Json & Whoami {
-  if (!object(v.user) || !object(v.token) || !Array.isArray(v.consumers)) return false;
+  if (!object(v.user) || !object(v.token) || !Array.isArray(v.consumers) || !nonnegativeInteger(v.head)) return false;
+  const head = v.head;
   return (
     typeof v.user.id === "string" &&
     typeof v.user.email === "string" &&
@@ -325,13 +326,12 @@ function isWhoami(v: Json): v is Json & Whoami {
     v.token.scopes.every((scope: unknown) => typeof scope === "string") &&
     typeof v.token.created_at === "string" &&
     typeof v.token.expires_at === "string" &&
-    nonnegativeInteger(v.head) &&
     v.consumers.every(
       (consumer: unknown) =>
         object(consumer) &&
         typeof consumer.name === "string" &&
         nonnegativeInteger(consumer.acked_through) &&
-        consumer.acked_through <= v.head &&
+        consumer.acked_through <= head &&
         typeof consumer.last_seen_at === "string" &&
         nonnegativeInteger(consumer.waiting),
     )

@@ -174,7 +174,7 @@ writability probe is reported as not tested.
 | What | Where |
 | --- | --- |
 | profile and tokens | `$XDG_CONFIG_HOME/onetray/profiles/<profile>.json` (default `~/.config/onetray/...`), mode 0600 |
-| cursors and locks | `$XDG_STATE_HOME/onetray/<profile>/<consumer>.cursor` and `follow-locks/<consumer>.lock` (default `~/.local/state/onetray/...`) |
+| cursors and locks | `$XDG_STATE_HOME/onetray/<profile>/<consumer>.cursor`, `refresh.lock` and `follow-locks/<consumer>.lock` (default `~/.local/state/onetray/...`) |
 
 `ONETRAY_CONFIG_DIR` and `ONETRAY_STATE_DIR` replace the `onetray` directories. Tokens are never printed or
 logged; a profile or JSONL file that other users can read is refused until it is `chmod 600` again.

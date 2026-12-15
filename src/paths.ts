@@ -45,7 +45,7 @@ export function profileStateDir(env: Env, profile: string): string {
   return join(stateDir(env), profile);
 }
 
-/** Held while a refresh token is exchanged, so only one process at a time rotates this profile's tokens. */
+/** Serializes sign-in file changes during login, refresh and logout. */
 export function refreshLockPath(env: Env, profile: string): string {
   return join(profileStateDir(env, profile), "refresh.lock");
 }

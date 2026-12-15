@@ -25,7 +25,7 @@ afterEach(async () => {
   box.cleanup();
 });
 
-function secrets(): string[] {
+function secrets(): [string, string] {
   const s = readProfile(box.env).signin!;
   return [s.access_token, s.refresh_token];
 }
