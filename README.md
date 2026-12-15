@@ -93,9 +93,6 @@ characters removed. In the JSON Lines file each line is the event exactly as the
 | `--jsonl <file>` | append events to `<file>` (created 0600) instead of printing them |
 | `--consumer <name>` | the name this stream's cursor and acknowledgements are kept under (default: the host name) |
 | `--from <seq\|head>` | start after event `<seq>`, or from now with `head`, replacing the saved cursor |
-| `--once` | read until caught up, then exit |
-| `--interval <s>` | seconds between reads when there is nothing new (default 10) |
-| `--limit <n>` | events per read, 1 to 200 (default 50) |
 
 ### Where it starts, and restarts
 
@@ -151,8 +148,8 @@ WantedBy=default.target
 
 `--dry-run` works with every command. follow then reads and logs only: it saves no cursor, sends no
 acknowledgement, writes no file and takes no lock. `login --dry-run` and `logout --dry-run` say what they would do
-without contacting the server. A dry run still refreshes an expiring access token, because a refresh token is
-replaced on use and the new one must be kept.
+without contacting the server. Authenticated dry runs use the current access token without refreshing it, so
+no rotated credentials are written.
 
 ## Doctor
 
@@ -161,7 +158,8 @@ onetray doctor
 ```
 
 checks the Node version, the profile file and its permissions, the tokens (by presence and end time only), the
-state directory, cursors and locks, and that the server accepts the sign-in.
+state directory, cursors and locks, and that the server accepts the sign-in. With `--dry-run`, the state directory
+writability probe is reported as not tested.
 
 ## Files
 

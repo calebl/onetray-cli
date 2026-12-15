@@ -143,6 +143,18 @@ describe("tokens", () => {
     );
   });
 
+  it("does not refresh or rewrite an expiring sign-in in dry-run", async () => {
+    await login(server, box.env, ann);
+    const p = readProfile(box.env);
+    const expiring = { ...p, signin: { ...p.signin!, expires_at: new Date(Date.now() + 1000).toISOString() } };
+    writeProfile(box.env, expiring);
+    const before = readFileSync(profilePath(box.env, "default"), "utf8");
+    const r = await run(["--dry-run", "whoami"], box.env);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(server.callsTo("/cli/v1/token").length, 0);
+    assert.equal(readFileSync(profilePath(box.env, "default"), "utf8"), before);
+  });
+
   it("drops the tokens and asks to sign in again when the refresh is refused", async () => {
     await login(server, box.env, ann);
     server.revokeAll();
@@ -165,14 +177,33 @@ describe("tokens", () => {
     assert.ok([...server.signins.values()].every((s) => !s.revoked), "a replay revoked the sign-in");
   });
 
-  it("never prints a token, even with whoami --json", async () => {
+  it("rejects malformed whoami data before displaying it", async () => {
     await login(server, box.env, ann);
-    const r = await run(["whoami", "--json"], box.env);
-    assert.equal(r.code, 0, r.err);
-    const me = JSON.parse(r.out) as { user: { email: string }; profile: string };
-    assert.equal(me.user.email, "ann@example.com");
-    assert.equal(me.profile, "default");
-    for (const s of secrets()) assert.ok(!r.out.includes(s));
+    server.inject.push({
+      path: "/cli/v1/whoami",
+      status: 200,
+      body: {
+        user: { id: "u1", email: "ann@example.com" },
+        token: { id: "tok-1", label: "test", scopes: ["read"], created_at: "now", expires_at: "later" },
+        head: 1,
+        consumers: [{ name: "testhost", acked_through: 0, last_seen_at: "now", waiting: "one" }],
+      },
+    });
+    const r = await run(["whoami"], box.env);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /whoami response is missing or has invalid fields/);
+    assert.equal(r.out, "");
+  });
+
+  it("drops refreshed tokens when the retried request is still unauthorized", async () => {
+    await login(server, box.env, ann);
+    const unauthorized = { error: "invalid_token", error_description: "the sign-in was revoked" };
+    server.inject.push({ path: "/cli/v1/whoami", status: 401, body: unauthorized });
+    server.inject.push({ path: "/cli/v1/whoami", status: 401, body: unauthorized });
+    const r = await run(["whoami"], box.env);
+    assert.equal(r.code, 3);
+    assert.equal(server.callsTo("/cli/v1/token").length, 1);
+    assert.equal(readProfile(box.env).signin, null);
   });
 
   it("refuses a token file others can read", async () => {

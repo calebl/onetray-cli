@@ -212,13 +212,89 @@ export interface Whoami {
   consumers: ConsumerStatus[];
 }
 
-function isEventsPage(v: Json): v is Json & EventsPage {
+function nonnegativeInteger(v: unknown): v is number {
+  return Number.isSafeInteger(v) && (v as number) >= 0;
+}
+
+function object(v: unknown): v is Json {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+function stringOrNull(v: unknown): v is string | null {
+  return typeof v === "string" || v === null;
+}
+
+function isStreamEvent(v: unknown): v is StreamEvent {
+  if (!object(v) || !object(v.item)) return false;
+  const item = v.item;
   return (
-    Array.isArray(v.events) &&
-    v.events.every((e: unknown) => !!e && typeof e === "object" && Number.isSafeInteger((e as Json).seq) && !!(e as Json).item) &&
-    Number.isSafeInteger(v.head) &&
-    Number.isSafeInteger(v.next) &&
-    typeof v.has_more === "boolean"
+    nonnegativeInteger(v.seq) &&
+    typeof v.event === "string" &&
+    stringOrNull(v.via) &&
+    typeof v.at === "string" &&
+    typeof item.id === "string" &&
+    typeof item.source === "string" &&
+    typeof item.kind === "string" &&
+    stringOrNull(item.kind_label) &&
+    stringOrNull(item.author_name) &&
+    stringOrNull(item.author_email) &&
+    stringOrNull(item.title) &&
+    stringOrNull(item.text) &&
+    typeof item.text_is_excerpt === "boolean" &&
+    stringOrNull(item.url) &&
+    stringOrNull(item.container_name) &&
+    typeof item.created_at === "string"
+  );
+}
+
+function eventsPage(v: Json, after: number): EventsPage | null {
+  if (
+    !Array.isArray(v.events) ||
+    !v.events.every(isStreamEvent) ||
+    !nonnegativeInteger(v.head) ||
+    !nonnegativeInteger(v.next) ||
+    !nonnegativeInteger(v.kept_after) ||
+    typeof v.has_more !== "boolean" ||
+    v.kept_after > after ||
+    after > v.next ||
+    v.next > v.head
+  ) {
+    return null;
+  }
+  let previous = after;
+  for (const event of v.events) {
+    if (event.seq <= previous || event.seq > v.next) return null;
+    previous = event.seq;
+  }
+  if (v.has_more) {
+    if (v.events.length === 0 || v.next !== previous || v.next >= v.head) return null;
+  } else if (v.next !== v.head) {
+    return null;
+  }
+  return v as unknown as EventsPage;
+}
+
+function isWhoami(v: Json): v is Json & Whoami {
+  if (!object(v.user) || !object(v.token) || !Array.isArray(v.consumers)) return false;
+  return (
+    typeof v.user.id === "string" &&
+    typeof v.user.email === "string" &&
+    typeof v.token.id === "string" &&
+    typeof v.token.label === "string" &&
+    Array.isArray(v.token.scopes) &&
+    v.token.scopes.every((scope: unknown) => typeof scope === "string") &&
+    typeof v.token.created_at === "string" &&
+    typeof v.token.expires_at === "string" &&
+    nonnegativeInteger(v.head) &&
+    v.consumers.every(
+      (consumer: unknown) =>
+        object(consumer) &&
+        typeof consumer.name === "string" &&
+        nonnegativeInteger(consumer.acked_through) &&
+        consumer.acked_through <= v.head &&
+        typeof consumer.last_seen_at === "string" &&
+        nonnegativeInteger(consumer.waiting),
+    )
   );
 }
 
@@ -228,6 +304,7 @@ export class Client {
   constructor(
     readonly ctx: Context,
     readonly store: ProfileStore,
+    private readonly readOnly = false,
   ) {
     const profile = store.read();
     if (!profile?.signin) throw new SignInRequired(`profile "${store.name}" is not signed in`);
@@ -246,7 +323,7 @@ export class Client {
   /** The current sign-in, refreshed first when its access token ends within a minute. */
   private async fresh(): Promise<SignIn> {
     const s = this.signin;
-    if (Date.parse(s.expires_at) - this.ctx.now() > REFRESH_SKEW_MS) return s;
+    if (this.readOnly || Date.parse(s.expires_at) - this.ctx.now() > REFRESH_SKEW_MS) return s;
     return this.refresh(s.refresh_token);
   }
 
@@ -288,9 +365,15 @@ export class Client {
     let s = await this.fresh();
     let r = await call(this.ctx, this.server, method, path, { body, token: s.access_token });
     if (r.status === 401) {
+      if (this.readOnly) {
+        const why = typeof r.body.error_description === "string" ? r.body.error_description : "the access token was refused";
+        throw new SignInRequired(why);
+      }
       s = await this.refresh(s.refresh_token);
       r = await call(this.ctx, this.server, method, path, { body, token: s.access_token });
       if (r.status === 401) {
+        this.profile = { server: this.profile.server, signin: null };
+        this.store.write(this.profile);
         const why = typeof r.body.error_description === "string" ? r.body.error_description : "the access token was refused";
         throw new SignInRequired(why);
       }
@@ -301,7 +384,8 @@ export class Client {
   async whoami(): Promise<Whoami> {
     const r = await this.authed("GET", "/cli/v1/whoami");
     if (r.status !== 200) throw errorOf(r);
-    return r.body as unknown as Whoami;
+    if (!isWhoami(r.body)) throw new ApiError(r.status, "bad_response", "the whoami response is missing or has invalid fields", r.body, undefined);
+    return r.body;
   }
 
   /** Events after `after`; throws StreamGap on a 410. */
@@ -309,11 +393,15 @@ export class Client {
     const r = await this.authed("GET", `/cli/v1/events?after=${after}&limit=${limit}`);
     if (r.status === 410) {
       const desc = typeof r.body.error === "string" ? r.body.error : "this cursor is older than the stream keeps";
-      throw new StreamGap(Number(r.body.kept_after ?? 0), Number(r.body.head ?? 0), desc);
+      if (!nonnegativeInteger(r.body.kept_after) || !nonnegativeInteger(r.body.head) || r.body.kept_after > r.body.head) {
+        throw new ApiError(r.status, "bad_response", "the stream gap response is missing or has invalid fields", r.body, undefined);
+      }
+      throw new StreamGap(r.body.kept_after, r.body.head, desc);
     }
     if (r.status !== 200) throw errorOf(r);
-    if (!isEventsPage(r.body)) throw new ApiError(r.status, "bad_response", "the events response is missing fields", r.body, undefined);
-    return { ...r.body, kept_after: Number(r.body.kept_after ?? 0) };
+    const page = eventsPage(r.body, after);
+    if (!page) throw new ApiError(r.status, "bad_response", "the events response is missing or has invalid fields", r.body, undefined);
+    return page;
   }
 
   async ack(consumer: string, through: number): Promise<void> {

@@ -1,9 +1,11 @@
 /** doctor, usage, and small helpers. */
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { defaultConsumer } from "../src/cli.js";
+import { writeCursor } from "../src/cursor.js";
 import { clean } from "../src/format.js";
-import { configDir, stateDir } from "../src/paths.js";
+import { cursorPath, configDir, profileStateDir, stateDir } from "../src/paths.js";
 import { normalizeServer } from "../src/profile.js";
 import { FakeServer, type User } from "./fake-server.js";
 import { login, readProfile, run, type Sandbox, sandbox } from "./helpers.js";
@@ -26,7 +28,7 @@ afterEach(async () => {
 describe("doctor", () => {
   it("passes for a signed-in profile and reports tokens by presence only", async () => {
     await login(server, box.env, ann);
-    await run(["follow", "--once"], box.env);
+    writeCursor(cursorPath(box.env, "default", "testhost"), "u1", 0, Date.now());
     const r = await run(["doctor"], box.env);
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /^ok +profile file .*mode 0600$/m);
@@ -41,6 +43,14 @@ describe("doctor", () => {
     const r = await run(["doctor"], box.env);
     assert.equal(r.code, 1);
     assert.match(r.out, /^fail profile .*does not exist; run "onetray -P default login"/m);
+  });
+
+  it("does not create state while checking an untouched profile in dry-run", async () => {
+    const state = profileStateDir(box.env, "default");
+    const r = await run(["--dry-run", "doctor"], box.env);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /state directory .*not tested \(dry run\)/);
+    assert.equal(existsSync(state), false);
   });
 
   it("fails when the server no longer accepts the sign-in", async () => {
@@ -60,7 +70,8 @@ describe("usage", () => {
     assert.equal(bad.code, 2);
     assert.match(bad.err, /--server is not an option of "follow"/);
     assert.equal((await run(["frobnicate"], box.env)).code, 2);
-    assert.equal((await run(["follow", "--limit", "500"], box.env)).code, 2);
+    assert.match((await run(["follow", "--once"], box.env)).err, /--once is not an option of "follow"/);
+    assert.match((await run(["whoami", "--json"], box.env)).err, /--json is not an option of "whoami"/);
     assert.equal((await run(["follow", "--from", "yesterday"], box.env)).code, 2);
   });
 });

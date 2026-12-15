@@ -2,10 +2,11 @@
  * Where `follow` delivers events: the terminal, or a JSON Lines file.
  *
  * `deliver` returns only once the sink holds the event; the cursor is saved after that, so a crash in between
- * replays the event. The file sink skips an event whose `seq` it already holds, so a replay never doubles a line.
+ * replays the event. The file sink skips an exact event already at the end, so a replay never doubles a line.
  */
 import { closeSync, fstatSync, fsyncSync, ftruncateSync, openSync, readSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { StreamEvent } from "./api.js";
 import { ensureDir, errorCode } from "./files.js";
 import { formatEvent } from "./format.js";
@@ -50,8 +51,7 @@ function tail(fd: number, size: number): Buffer {
 
 export class JsonlSink implements Sink {
   private fd: number | null = null;
-  /** The highest `seq` the file already holds, or -1. */
-  private last = -1;
+  private lastEvent: unknown;
 
   constructor(
     readonly path: string,
@@ -83,7 +83,7 @@ export class JsonlSink implements Sink {
           // A partial last line, from a crash mid-write: drop it, as it was never accepted.
           const cut = chunk.lastIndexOf(0x0a) + 1;
           if (cut === 0 && size > chunk.length) throw new Error(`${this.path}: the last line is longer than ${TAIL_BYTES} bytes`);
-          this.log(`${this.path}: dropping a partial last line (${end - cut} bytes)`);
+          this.log(`${this.path}: ${this.dryRun ? "would drop" : "dropping"} a partial last line (${end - cut} bytes)`);
           if (!this.dryRun) ftruncateSync(fd, size - (end - cut));
           end = cut;
         }
@@ -91,8 +91,7 @@ export class JsonlSink implements Sink {
         const lastLine = lines[lines.length - 1];
         if (lastLine) {
           try {
-            const seq = (JSON.parse(lastLine) as { seq?: unknown }).seq;
-            if (Number.isSafeInteger(seq)) this.last = seq as number;
+            this.lastEvent = JSON.parse(lastLine) as unknown;
           } catch {
             this.log(`${this.path}: the last line is not an event; replays will not be detected`);
           }
@@ -107,7 +106,7 @@ export class JsonlSink implements Sink {
   }
 
   deliver(ev: StreamEvent): void {
-    if (ev.seq <= this.last) {
+    if (isDeepStrictEqual(ev, this.lastEvent)) {
       this.log(`#${ev.seq} is already in ${this.path}; skipped`);
       return;
     }
@@ -117,7 +116,7 @@ export class JsonlSink implements Sink {
     }
     writeAll(this.fd, `${JSON.stringify(ev)}\n`);
     fsyncSync(this.fd);
-    this.last = ev.seq;
+    this.lastEvent = ev;
   }
 
   close(): void {

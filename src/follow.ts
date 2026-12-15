@@ -32,9 +32,6 @@ export interface FollowOptions {
   profile: string;
   consumer: string;
   from: number | "head" | undefined;
-  once: boolean;
-  intervalMs: number;
-  limit: number;
   dryRun: boolean;
   signal: AbortSignal;
   now(): number;
@@ -42,6 +39,8 @@ export interface FollowOptions {
   log(line: string): void;
 }
 
+const INTERVAL_MS = 10_000;
+const PAGE_LIMIT = 50;
 const MAX_BACKOFF_MS = 5 * 60_000;
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -57,7 +56,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Run follow until stopped (or, with `once`, until caught up). Returns the exit code. */
+/** Run follow until stopped. Returns the exit code. */
 export async function follow(client: Client, sink: Sink, o: FollowOptions): Promise<number> {
   let lock: Lock | null = null;
   if (!o.dryRun) lock = acquireLock(followLockPath(o.env, o.profile, o.consumer), o.hostname);
@@ -115,7 +114,7 @@ async function run(client: Client, sink: Sink, o: FollowOptions): Promise<number
   while (!o.signal.aborted) {
     let page;
     try {
-      page = await client.events(cursor, o.limit);
+      page = await client.events(cursor, PAGE_LIMIT);
     } catch (e) {
       if (e instanceof StreamGap) {
         o.log(
@@ -127,11 +126,10 @@ async function run(client: Client, sink: Sink, o: FollowOptions): Promise<number
       const retryable = e instanceof NetworkError || (e instanceof ApiError && (e.status === 429 || e.status >= 500));
       if (!retryable) throw e;
       failures++;
-      const wait = e instanceof ApiError && e.retryAfterSeconds ? e.retryAfterSeconds * 1000 : Math.min(o.intervalMs * 2 ** failures, MAX_BACKOFF_MS);
+      const wait = e instanceof ApiError && e.retryAfterSeconds ? e.retryAfterSeconds * 1000 : Math.min(INTERVAL_MS * 2 ** failures, MAX_BACKOFF_MS);
       const problem = (e as Error).message;
       if (problem !== lastProblem) o.log(`${problem}; retrying in ${Math.round(wait / 1000)} s`);
       lastProblem = problem;
-      if (o.once) return 1;
       await sleep(wait, o.signal);
       continue;
     }
@@ -160,8 +158,7 @@ async function run(client: Client, sink: Sink, o: FollowOptions): Promise<number
       }
     }
     if (page.has_more) continue;
-    if (o.once) break;
-    await sleep(o.intervalMs, o.signal);
+    await sleep(INTERVAL_MS, o.signal);
   }
   return 0;
 }

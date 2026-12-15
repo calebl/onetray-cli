@@ -41,14 +41,11 @@ const GLOBAL_OPTIONS = {
 const COMMAND_OPTIONS = {
   login: { server: { type: "string" }, label: { type: "string" } },
   logout: {},
-  whoami: { json: { type: "boolean" } },
+  whoami: {},
   follow: {
     jsonl: { type: "string" },
     consumer: { type: "string" },
     from: { type: "string" },
-    once: { type: "boolean" },
-    interval: { type: "string" },
-    limit: { type: "string" },
   },
   doctor: {},
   profiles: {},
@@ -67,14 +64,10 @@ Commands:
                --label <text>   how this sign-in is listed on Accounts (default: host and profile)
   logout     Revoke this sign-in on the server and remove its tokens
   whoami     Show who this profile is signed in as, the stream head and consumers
-               --json           print JSON
   follow     Print new tray items as they arrive, catching up from the saved cursor
                --jsonl <file>   append each event as one JSON line to <file> instead
                --consumer <n>   consumer name for the cursor and acknowledgements (default: host name)
                --from <seq|head>  start after this event (or from now), overriding the saved cursor
-               --once           read until caught up, then exit
-               --interval <s>   seconds between reads when idle (default 10)
-               --limit <n>      events per read, 1 to 200 (default 50)
   doctor     Check this profile's files, tokens and server
   profiles   List saved profiles
 
@@ -109,13 +102,6 @@ function parse(argv: string[]) {
 
 function str(v: string | boolean | undefined): string | undefined {
   return typeof v === "string" ? v : undefined;
-}
-
-function intOption(name: string, raw: string | undefined, fallback: number, min: number, max: number): number {
-  if (raw === undefined) return fallback;
-  const n = Number(raw);
-  if (!/^\d+$/.test(raw) || n < min || n > max) throw new UsageError(`--${name} must be a whole number from ${min} to ${max}`);
-  return n;
 }
 
 /** A consumer name from the host name: invalid characters become dashes, and it starts with a letter or digit. */
@@ -225,15 +211,11 @@ async function logout(io: Io, profile: string, dryRun: boolean): Promise<number>
   return 0;
 }
 
-async function whoami(io: Io, profile: string, json: boolean): Promise<number> {
+async function whoami(io: Io, profile: string, dryRun: boolean): Promise<number> {
   const store = new ProfileStore(io.env, profile);
-  const client = new Client(context(io), store);
+  const client = new Client(context(io), store, dryRun);
   const me = await client.whoami();
   const s = client.signin;
-  if (json) {
-    io.out(`${JSON.stringify({ profile, server: client.server, ...me, refresh_expires_at: s.refresh_expires_at }, null, 2)}\n`);
-    return 0;
-  }
   const lines = [
     `profile:        ${profile}`,
     `server:         ${client.server}`,
@@ -261,11 +243,9 @@ async function runFollow(io: Io, profile: string, values: Record<string, string 
     else if (/^\d{1,15}$/.test(rawFrom)) from = Number(rawFrom);
     else throw new UsageError('--from must be an event number or "head"');
   }
-  const intervalMs = intOption("interval", str(values.interval), 10, 1, 3600) * 1000;
-  const limit = intOption("limit", str(values.limit), 50, 1, 200);
   const log = (line: string) => io.err(`${iso(io.now())} ${line}\n`);
 
-  const client = new Client(context(io), new ProfileStore(io.env, profile));
+  const client = new Client(context(io), new ProfileStore(io.env, profile), dryRun);
   const jsonl = str(values.jsonl);
   const sink: Sink = jsonl ? new JsonlSink(jsonl, dryRun, log) : new TerminalSink(io.out);
   try {
@@ -275,9 +255,6 @@ async function runFollow(io: Io, profile: string, values: Record<string, string 
       profile,
       consumer,
       from,
-      once: values.once === true,
-      intervalMs,
-      limit,
       dryRun,
       signal: io.signal,
       now: io.now,
@@ -296,7 +273,7 @@ async function runFollow(io: Io, profile: string, values: Record<string, string 
 
 type Check = { status: "ok" | "warn" | "fail"; name: string; detail: string };
 
-async function doctor(io: Io, profile: string): Promise<number> {
+async function doctor(io: Io, profile: string, dryRun: boolean): Promise<number> {
   const checks: Check[] = [];
   const add = (status: Check["status"], name: string, detail: string) => checks.push({ status, name, detail });
 
@@ -337,14 +314,18 @@ async function doctor(io: Io, profile: string): Promise<number> {
   }
 
   const state = profileStateDir(io.env, profile);
-  try {
-    ensureDir(state);
-    const probe = join(state, `.doctor-${process.pid}`);
-    writeFileAtomic(probe, "ok\n");
-    rmSync(probe, { force: true });
-    add("ok", "state directory", `${state}, writable`);
-  } catch (e) {
-    add("fail", "state directory", `${state}: ${(e as Error).message}`);
+  if (dryRun) {
+    add("warn", "state directory", `${state}, writable check not tested (dry run)`);
+  } else {
+    try {
+      ensureDir(state);
+      const probe = join(state, `.doctor-${process.pid}`);
+      writeFileAtomic(probe, "ok\n");
+      rmSync(probe, { force: true });
+      add("ok", "state directory", `${state}, writable`);
+    } catch (e) {
+      add("fail", "state directory", `${state}: ${(e as Error).message}`);
+    }
   }
   let entries: string[] = [];
   try {
@@ -369,7 +350,7 @@ async function doctor(io: Io, profile: string): Promise<number> {
 
   if (signedIn) {
     try {
-      const me = await new Client(context(io), store).whoami();
+      const me = await new Client(context(io), store, dryRun).whoami();
       add("ok", "server reply", `signed in as ${clean(me.user.email)}; stream head #${me.head}; ${me.consumers.length} consumer(s)`);
     } catch (e) {
       if (!(e instanceof SignInRequired || e instanceof ApiError || e instanceof NetworkError)) throw e;
@@ -423,11 +404,11 @@ export async function main(argv: string[], io: Io): Promise<number> {
       case "logout":
         return await logout(io, profile, dryRun);
       case "whoami":
-        return await whoami(io, profile, values.json === true);
+        return await whoami(io, profile, dryRun);
       case "follow":
         return await runFollow(io, profile, values, dryRun);
       case "doctor":
-        return await doctor(io, profile);
+        return await doctor(io, profile, dryRun);
       case "profiles":
         return profiles(io, profile);
     }
