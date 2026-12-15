@@ -70,8 +70,8 @@ export async function follow(client: Client, sink: Sink, o: FollowOptions): Prom
     from = o.from === "head" ? "now (--from head)" : `--from ${o.from}`;
   } else {
     const saved = readCursor(file);
-    if (saved && saved.user !== user) o.log(`ignoring ${file}: it was saved for another user`);
-    if (saved && saved.user === user) {
+    if (saved && (saved.server !== client.server || saved.user !== user)) o.log(`ignoring ${file}: it was saved for another server or user`);
+    if (saved && saved.server === client.server && saved.user === user) {
       cursor = saved.seq;
       from = "the saved cursor";
       fromFile = true;
@@ -89,7 +89,7 @@ export async function follow(client: Client, sink: Sink, o: FollowOptions): Prom
   }
 
   const save = (seq: number) => {
-    if (!o.dryRun) writeCursor(file, user, seq, o.now());
+    if (!o.dryRun) writeCursor(file, client.server, user, seq, o.now());
   };
   // Pin a starting point that did not come from the file, so a restart resumes here rather than at a later head.
   if (!fromFile) save(cursor);

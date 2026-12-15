@@ -30,7 +30,7 @@ afterEach(async () => {
 describe("doctor", () => {
   it("passes for a signed-in profile and reports tokens by presence only", async () => {
     await login(server, box.env, ann);
-    writeCursor(cursorPath(box.env, "default", "testhost"), "u1", 0, Date.now());
+    writeCursor(cursorPath(box.env, "default", "testhost"), server.url, "u1", 0, Date.now());
     const r = await run(["doctor"], box.env);
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /^ok +profile file .*mode 0600$/m);

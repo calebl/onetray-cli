@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { readCursor, writeCursor } from "../src/cursor.js";
+import { readCursor, writeCursor as writeCursorForServer } from "../src/cursor.js";
 import { acquireLock } from "../src/files.js";
 import { cursorPath, followLockPath } from "../src/paths.js";
 import { FakeServer, type User } from "./fake-server.js";
@@ -27,6 +27,7 @@ afterEach(async () => {
 });
 
 const cursorFile = (consumer = HOST) => cursorPath(box.env, "default", consumer);
+const writeCursor = (path: string, user: string, seq: number, now: number) => writeCursorForServer(path, server.url, user, seq, now);
 const seqsIn = (out: string) => [...out.matchAll(/^#(\d+) /gm)].map((m) => Number(m[1]));
 
 async function waitFor(predicate: () => boolean): Promise<void> {
@@ -84,8 +85,24 @@ describe("where follow starts", () => {
     server.addEvent(ann);
     writeCursor(cursorFile(), "someone-else", 0, Date.now());
     const r = await followUntil([], () => server.callsTo("/cli/v1/events").length >= 1);
-    assert.match(r.err, /saved for another user/);
+    assert.match(r.err, /saved for another server or user/);
     assert.equal(r.out, "");
+  });
+
+  it("ignores a same-user cursor saved for another server", async () => {
+    const first = server;
+    writeCursorForServer(cursorFile(), first.url, "u1", 1, Date.now());
+    await run(["logout"], box.env);
+    await first.stop();
+
+    server = await new FakeServer().start();
+    ann = server.addUser("u1", "ann@example.com");
+    await login(server, box.env, ann);
+    for (let i = 0; i < 3; i++) server.addEvent(ann);
+    const r = await followUntil([], () => readCursor(cursorFile())?.server === server.url);
+    assert.match(r.err, /saved for another server or user/);
+    assert.equal(r.out, "");
+    assert.equal(readCursor(cursorFile())?.seq, 3);
   });
 
   it("--from replaces the cursor, and --from head starts from now", async () => {

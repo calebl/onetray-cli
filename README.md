@@ -105,6 +105,9 @@ On start, follow takes the first of:
    consumer resumes where the old one stopped;
 4. the stream's newest event: a brand-new consumer starts from now and does not replay history.
 
+A saved cursor is used only when both its server and user match the current sign-in; changing either starts as a
+new consumer instead of reusing another stream's position.
+
 It then reads the events after the cursor, delivers each one, and saves the cursor after each delivery by
 writing a temporary file and renaming it over the old one. A crash between delivery and the save replays only
 that event. Terminal output may therefore print it again. The JSON Lines sink compares the replay with the last

@@ -132,63 +132,66 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
     io.err(`profile "${profile}" is already signed in as ${clean(existing.signin.user.email)} on ${existing.server}; run "onetray -P ${profile} logout" first\n`);
     return 1;
   }
-  const server = normalizeServer(str(values.server) ?? existing?.server ?? DEFAULT_SERVER);
+  const requestedServer = str(values.server);
   const label = clean(str(values.label) ?? `${io.hostname} (onetray-cli, profile ${profile})`, 120);
   if (dryRun) {
+    const server = normalizeServer(requestedServer ?? existing?.server ?? DEFAULT_SERVER);
     io.out(`[dry-run] would start a device login on ${server} for profile "${profile}", labelled "${label}"; nothing was sent\n`);
     return 0;
   }
-  const ctx = context(io);
-  const start = await startDevice(ctx, server, label);
-  io.out(`To sign in, open ${clean(start.verification_uri)} and enter the code ${clean(start.user_code)}\n`);
-  io.out(`Waiting for approval (the code works for ${Math.round(start.expires_in / 60)} minutes)...\n`);
-  let interval = Math.max(start.interval, 1) * 1000;
-  const deadline = io.now() + start.expires_in * 1000;
-  let lastProblem = "";
-  while (io.now() < deadline) {
-    await io.sleep(interval, io.signal);
-    if (io.signal.aborted) return 130;
-    let poll;
-    try {
-      poll = await pollDevice(ctx, server, start.device_code);
-    } catch (e) {
-      if (!(e instanceof NetworkError || (e instanceof ApiError && (e.status === 429 || e.status >= 500)))) throw e;
-      if (e.message !== lastProblem) io.err(`${e.message}; still waiting\n`);
-      lastProblem = e.message;
-      if (e instanceof ApiError && e.retryAfterSeconds) interval = Math.max(interval, e.retryAfterSeconds * 1000);
-      continue;
+
+  const lock = await waitForLock(refreshLockPath(io.env, profile), io.hostname, SIGNIN_LOCK_WAIT_MS);
+  try {
+    const current = store.read();
+    if (current?.signin) {
+      io.err(`profile "${profile}" is already signed in as ${clean(current.signin.user.email)} on ${current.server}; run "onetray -P ${profile} logout" first\n`);
+      return 1;
     }
-    if (poll.status === "issued" && "tokens" in poll) {
-      const lock = await waitForLock(refreshLockPath(io.env, profile), io.hostname, SIGNIN_LOCK_WAIT_MS);
+    const server = normalizeServer(requestedServer ?? current?.server ?? DEFAULT_SERVER);
+    const ctx = context(io);
+    const start = await startDevice(ctx, server, label);
+    io.out(`To sign in, open ${clean(start.verification_uri)} and enter the code ${clean(start.user_code)}\n`);
+    io.out(`Waiting for approval (the code works for ${Math.round(start.expires_in / 60)} minutes)...\n`);
+    let interval = start.interval * 1000;
+    const deadline = io.now() + start.expires_in * 1000;
+    let lastProblem = "";
+    while (io.now() < deadline) {
+      await io.sleep(interval, io.signal);
+      if (io.signal.aborted) return 130;
+      let poll;
       try {
-        const current = store.read();
-        if (current?.signin) {
-          io.err(`profile "${profile}" was signed in as ${clean(current.signin.user.email)} while this login was waiting; the new sign-in was not saved\n`);
-          return 1;
-        }
-        store.write({ server, signin: signInFrom(poll.tokens, label, io.now()) });
-      } finally {
-        lock.release();
+        poll = await pollDevice(ctx, server, start.device_code);
+      } catch (e) {
+        if (!(e instanceof NetworkError || (e instanceof ApiError && (e.status === 429 || e.status >= 500)))) throw e;
+        if (e.message !== lastProblem) io.err(`${e.message}; still waiting\n`);
+        lastProblem = e.message;
+        if (e instanceof ApiError && e.retryAfterSeconds) interval = Math.max(interval, e.retryAfterSeconds * 1000);
+        continue;
       }
-      io.out(`Signed in as ${clean(poll.tokens.user.email)} on ${server} (profile "${profile}")\n`);
-      return 0;
+      if (poll.status === "issued" && "tokens" in poll) {
+        store.write({ server, signin: signInFrom(poll.tokens, label, io.now()) });
+        io.out(`Signed in as ${clean(poll.tokens.user.email)} on ${server} (profile "${profile}")\n`);
+        return 0;
+      }
+      if (poll.status === "authorization_pending") continue;
+      if (poll.status === "slow_down") {
+        interval += 5000;
+        continue;
+      }
+      const why: Record<string, string> = {
+        access_denied: "the sign-in was denied",
+        expired_token: "the code expired before it was approved",
+        invalid_grant: "the server no longer knows this login",
+      };
+      const reason = Object.hasOwn(why, poll.status) ? why[poll.status]! : clean(poll.status);
+      io.err(`login failed: ${reason}; run "onetray login" to try again\n`);
+      return 1;
     }
-    if (poll.status === "authorization_pending") continue;
-    if (poll.status === "slow_down") {
-      interval += 5000;
-      continue;
-    }
-    const why: Record<string, string> = {
-      access_denied: "the sign-in was denied",
-      expired_token: "the code expired before it was approved",
-      invalid_grant: "the server no longer knows this login",
-    };
-    const reason = Object.hasOwn(why, poll.status) ? why[poll.status]! : clean(poll.status);
-    io.err(`login failed: ${reason}; run "onetray login" to try again\n`);
+    io.err(`login failed: the code expired before it was approved; run "onetray login" to try again\n`);
     return 1;
+  } finally {
+    lock.release();
   }
-  io.err(`login failed: the code expired before it was approved; run "onetray login" to try again\n`);
-  return 1;
 }
 
 async function logout(io: Io, profile: string, dryRun: boolean): Promise<number> {

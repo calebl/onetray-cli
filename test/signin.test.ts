@@ -1,6 +1,7 @@
 /** Device login, profiles, token refresh and rotation, logout, and the token file's privacy. */
 import assert from "node:assert/strict";
-import { chmodSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { Client } from "../src/api.js";
 import { acquireLock } from "../src/files.js";
@@ -59,6 +60,47 @@ describe("login", () => {
     assert.ok(!r.err.includes("function toString"));
   });
 
+  it("does not start device login when the profile lock is stale", async () => {
+    const path = refreshLockPath(box.env, "default");
+    const lock = acquireLock(path, HOST);
+    lock.release();
+    const gone = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"]).stdout.toString();
+    writeFileSync(path, JSON.stringify({ pid: Number(gone), host: HOST, started: "", nonce: "old" }));
+    const r = await run(["login", "--server", server.url], box.env);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /remove this lock file/);
+    assert.equal(server.calls.length, 0);
+  });
+
+  it("rejects malformed device and token timing before saving", async () => {
+    server.inject.push({
+      path: "/cli/v1/device",
+      status: 200,
+      body: { device_code: "", user_code: "CODE", verification_uri: "http://example.test", expires_in: -1, interval: Number.POSITIVE_INFINITY },
+    });
+    const start = await run(["login", "--server", server.url], box.env);
+    assert.equal(start.code, 1);
+    assert.match(start.err, /device login response is missing or has invalid fields/);
+    assert.equal(new ProfileStore(box.env, "default").read(), null);
+
+    server.inject.push({
+      path: "/cli/v1/device/token",
+      status: 200,
+      body: {
+        access_token: "",
+        refresh_token: "refresh",
+        token_id: "token",
+        expires_in: Number.MAX_SAFE_INTEGER,
+        refresh_token_expires_in: 3600,
+        user: { id: "u1", email: "ann@example.com" },
+      },
+    });
+    const token = await run(["login", "--server", server.url], box.env);
+    assert.equal(token.code, 1);
+    assert.match(token.err, /token response is missing or has invalid fields/);
+    assert.equal(new ProfileStore(box.env, "default").read(), null);
+  });
+
   it("reports a denied login and saves nothing", async () => {
     server.autoApprove = { user: ann, pendingPolls: 0, deny: true };
     const r = await run(["login", "--server", server.url], box.env);
@@ -71,6 +113,17 @@ describe("login", () => {
     const r = await run(["login", "--server", "http://example.com"], box.env);
     assert.equal(r.code, 1);
     assert.match(r.err, /must use https/);
+  });
+
+  it("lets only one concurrent login start a device flow", async () => {
+    server.autoApprove = { user: ann, pendingPolls: 0 };
+    const results = await Promise.all([
+      run(["login", "--server", server.url], box.env),
+      run(["login", "--server", server.url], box.env),
+    ]);
+    assert.deepEqual(results.map((r) => r.code).sort(), [0, 1]);
+    assert.equal(server.callsTo("/cli/v1/device").length, 1);
+    assert.equal(server.signins.size, 1);
   });
 
   it("refuses to sign in twice without logging out", async () => {

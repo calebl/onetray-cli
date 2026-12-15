@@ -120,21 +120,34 @@ async function call(
   return { status: res.status, body, headers: res.headers };
 }
 
+function nonemptyString(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0;
+}
+
+function lifetimeSeconds(v: unknown): v is number {
+  return Number.isSafeInteger(v) && (v as number) > 0 && (v as number) <= 8_000_000_000_000;
+}
+
+function intervalSeconds(v: unknown): v is number {
+  return Number.isSafeInteger(v) && (v as number) > 0 && (v as number) <= 2_147_483;
+}
+
 function isTokenResponse(v: Json): v is Json & TokenResponse {
   const user = v.user as Json | undefined;
   return (
-    typeof v.access_token === "string" &&
-    typeof v.refresh_token === "string" &&
-    typeof v.expires_in === "number" &&
-    typeof v.refresh_token_expires_in === "number" &&
+    nonemptyString(v.access_token) &&
+    nonemptyString(v.refresh_token) &&
+    nonemptyString(v.token_id) &&
+    lifetimeSeconds(v.expires_in) &&
+    lifetimeSeconds(v.refresh_token_expires_in) &&
     !!user &&
-    typeof user.id === "string" &&
-    typeof user.email === "string"
+    nonemptyString(user.id) &&
+    nonemptyString(user.email)
   );
 }
 
 function tokenResponse(r: Reply): TokenResponse {
-  if (!isTokenResponse(r.body)) throw new ApiError(r.status, "bad_response", "the token response is missing fields", r.body, undefined);
+  if (!isTokenResponse(r.body)) throw new ApiError(r.status, "bad_response", "the token response is missing or has invalid fields", r.body, undefined);
   return {
     access_token: r.body.access_token,
     token_type: typeof r.body.token_type === "string" ? r.body.token_type : "Bearer",
@@ -161,15 +174,21 @@ export async function startDevice(ctx: Context, server: string, label: string): 
   const r = await call(ctx, server, "POST", "/cli/v1/device", { body: { label } });
   if (r.status !== 200) throw errorOf(r);
   const b = r.body;
-  if (typeof b.device_code !== "string" || typeof b.user_code !== "string" || typeof b.verification_uri !== "string") {
-    throw new ApiError(r.status, "bad_response", "the device login response is missing fields", b, undefined);
+  if (
+    !nonemptyString(b.device_code) ||
+    !nonemptyString(b.user_code) ||
+    !nonemptyString(b.verification_uri) ||
+    !lifetimeSeconds(b.expires_in) ||
+    !intervalSeconds(b.interval)
+  ) {
+    throw new ApiError(r.status, "bad_response", "the device login response is missing or has invalid fields", b, undefined);
   }
   return {
     device_code: b.device_code,
     user_code: b.user_code,
     verification_uri: b.verification_uri,
-    expires_in: typeof b.expires_in === "number" ? b.expires_in : 600,
-    interval: typeof b.interval === "number" ? b.interval : 5,
+    expires_in: b.expires_in,
+    interval: b.interval,
   };
 }
 
