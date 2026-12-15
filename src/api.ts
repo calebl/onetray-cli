@@ -67,7 +67,24 @@ function errorOf(r: Reply): ApiError {
   return new ApiError(r.status, code, description, r.body, Number.isFinite(retry) && retry > 0 ? retry : undefined);
 }
 
-async function call(ctx: Context, server: string, method: "GET" | "POST", path: string, opts: { body?: Json; token?: string } = {}): Promise<Reply> {
+function remoteText(value: string, secrets: readonly string[]): string {
+  let text = value;
+  for (const secret of secrets) {
+    if (secret) text = text.split(secret).join("[REDACTED]");
+  }
+  return text
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function call(
+  ctx: Context,
+  server: string,
+  method: "GET" | "POST",
+  path: string,
+  opts: { body?: Json; token?: string; secrets?: readonly string[] } = {},
+): Promise<Reply> {
   const headers: Record<string, string> = { accept: "application/json", "user-agent": ctx.userAgent };
   if (opts.body) headers["content-type"] = "application/json";
   if (opts.token) headers.authorization = `Bearer ${opts.token}`;
@@ -85,9 +102,11 @@ async function call(ctx: Context, server: string, method: "GET" | "POST", path: 
     throw new NetworkError(`could not reach ${server}: ${cause}`);
   }
   const text = await res.text().catch(() => "");
+  const secrets = opts.secrets ?? (opts.token ? [opts.token] : []);
   if (res.status >= 300 && res.status < 400) {
     // /cli must not sit behind a login page; a redirect here usually means it does.
-    throw new ApiError(res.status, "redirect", `${server}${path} redirected to ${res.headers.get("location") ?? "elsewhere"}; is /cli behind a login page?`, {}, undefined);
+    const location = remoteText(res.headers.get("location") ?? "elsewhere", secrets);
+    throw new ApiError(res.status, "redirect", `${server}${path} redirected to ${location}; is /cli behind a login page?`, {}, undefined);
   }
   let body: Json = {};
   try {
@@ -96,6 +115,8 @@ async function call(ctx: Context, server: string, method: "GET" | "POST", path: 
   } catch {
     if (res.status >= 400) body = { error_description: text.slice(0, 200) };
   }
+  if (typeof body.error === "string") body.error = remoteText(body.error, secrets);
+  if (typeof body.error_description === "string") body.error_description = remoteText(body.error_description, secrets);
   return { status: res.status, body, headers: res.headers };
 }
 
@@ -340,7 +361,10 @@ export class Client {
         this.profile = current;
         return current.signin;
       }
-      const r = await call(this.ctx, current.server, "POST", "/cli/v1/token", { body: { grant_type: "refresh_token", refresh_token: stale } });
+      const r = await call(this.ctx, current.server, "POST", "/cli/v1/token", {
+        body: { grant_type: "refresh_token", refresh_token: stale },
+        secrets: [current.signin.access_token, current.signin.refresh_token],
+      });
       if (r.status === 200) {
         const signin = signInFrom(tokenResponse(r), current.signin.label, this.ctx.now(), current.signin.signed_in_at);
         this.profile = { ...current, signin };
@@ -363,14 +387,22 @@ export class Client {
   /** A request with the access token; one 401 refreshes and retries, a second means signing in again. */
   private async authed(method: "GET" | "POST", path: string, body?: Json): Promise<Reply> {
     let s = await this.fresh();
-    let r = await call(this.ctx, this.server, method, path, { body, token: s.access_token });
+    let r = await call(this.ctx, this.server, method, path, {
+      body,
+      token: s.access_token,
+      secrets: [s.access_token, s.refresh_token],
+    });
     if (r.status === 401) {
       if (this.readOnly) {
         const why = typeof r.body.error_description === "string" ? r.body.error_description : "the access token was refused";
         throw new SignInRequired(why);
       }
       s = await this.refresh(s.refresh_token);
-      r = await call(this.ctx, this.server, method, path, { body, token: s.access_token });
+      r = await call(this.ctx, this.server, method, path, {
+        body,
+        token: s.access_token,
+        secrets: [s.access_token, s.refresh_token],
+      });
       if (r.status === 401) {
         this.profile = { server: this.profile.server, signin: null };
         this.store.write(this.profile);
@@ -393,7 +425,7 @@ export class Client {
     const r = await this.authed("GET", `/cli/v1/events?after=${after}&limit=${limit}`);
     if (r.status === 410) {
       const desc = typeof r.body.error === "string" ? r.body.error : "this cursor is older than the stream keeps";
-      if (!nonnegativeInteger(r.body.kept_after) || !nonnegativeInteger(r.body.head) || r.body.kept_after > r.body.head) {
+      if (!nonnegativeInteger(r.body.kept_after) || !nonnegativeInteger(r.body.head) || after >= r.body.kept_after || r.body.kept_after > r.body.head) {
         throw new ApiError(r.status, "bad_response", "the stream gap response is missing or has invalid fields", r.body, undefined);
       }
       throw new StreamGap(r.body.kept_after, r.body.head, desc);

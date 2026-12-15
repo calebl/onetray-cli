@@ -195,6 +195,24 @@ describe("tokens", () => {
     assert.equal(r.out, "");
   });
 
+  it("redacts tokens and terminal controls from server errors", async () => {
+    await login(server, box.env, ann);
+    const [access, refresh] = secrets();
+    server.inject.push({
+      path: "/cli/v1/whoami",
+      status: 503,
+      body: {
+        error: `unavailable\u001b[31m ${access}`,
+        error_description: `try ${refresh}\nagain`,
+      },
+    });
+    const r = await run(["whoami"], box.env);
+    assert.equal(r.code, 1);
+    assert.ok(!r.err.includes(access) && !r.err.includes(refresh));
+    assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(r.err));
+    assert.match(r.err, /\[REDACTED\]/);
+  });
+
   it("drops refreshed tokens when the retried request is still unauthorized", async () => {
     await login(server, box.env, ann);
     const unauthorized = { error: "invalid_token", error_description: "the sign-in was revoked" };

@@ -49,7 +49,13 @@ function tempName(path: string): string {
 function writeNew(path: string, data: string, mode: number): void {
   const fd = openSync(path, "wx", mode);
   try {
-    writeSync(fd, data);
+    const bytes = Buffer.from(data, "utf8");
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = writeSync(fd, bytes, offset, bytes.length - offset);
+      if (written === 0) throw new Error(`could not finish writing ${path}`);
+      offset += written;
+    }
     fsyncSync(fd);
   } finally {
     closeSync(fd);

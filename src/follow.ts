@@ -17,8 +17,7 @@
  */
 import { type Client, ApiError, NetworkError, StreamGap } from "./api.js";
 import { readCursor, writeCursor } from "./cursor.js";
-import { acquireLock, type Lock } from "./files.js";
-import { cursorPath, type Env, followLockPath } from "./paths.js";
+import { cursorPath, type Env } from "./paths.js";
 import type { Sink } from "./sinks.js";
 
 export const EXIT_GAP = 4;
@@ -28,7 +27,6 @@ export class CursorAhead extends Error {}
 
 export interface FollowOptions {
   env: Env;
-  hostname: string;
   profile: string;
   consumer: string;
   from: number | "head" | undefined;
@@ -58,16 +56,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 /** Run follow until stopped. Returns the exit code. */
 export async function follow(client: Client, sink: Sink, o: FollowOptions): Promise<number> {
-  let lock: Lock | null = null;
-  if (!o.dryRun) lock = acquireLock(followLockPath(o.env, o.profile, o.consumer), o.hostname);
-  try {
-    return await run(client, sink, o);
-  } finally {
-    lock?.release();
-  }
-}
-
-async function run(client: Client, sink: Sink, o: FollowOptions): Promise<number> {
   const file = cursorPath(o.env, o.profile, o.consumer);
   const me = await client.whoami();
   const user = me.user.id;

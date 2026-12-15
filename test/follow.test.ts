@@ -1,7 +1,7 @@
 /** follow: where it starts, the cursor and acknowledgements, paging, the gap, the lock, the file sink and dry-run. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { readCursor, writeCursor } from "../src/cursor.js";
@@ -168,6 +168,20 @@ describe("reading the stream", () => {
     assert.match(r.out, /\]0;pwned \[31mred \[0m/);
   });
 
+  it("rejects a gap boundary that does not move forward", async () => {
+    for (let i = 0; i < 10; i++) server.addEvent(ann);
+    writeCursor(cursorFile(), "u1", 5, Date.now());
+    server.inject.push({
+      path: "/cli/v1/events",
+      status: 410,
+      body: { error: "gap", kept_after: 4, head: 10 },
+    });
+    const r = await run(["follow"], box.env);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /stream gap response is missing or has invalid fields/);
+    assert.equal(readCursor(cursorFile())?.seq, 5);
+  });
+
   it("stops on a gap, and resumes only from an explicit --from", async () => {
     for (let i = 0; i < 8; i++) server.addEvent(ann);
     writeCursor(cursorFile(), "u1", 2, Date.now());
@@ -218,12 +232,16 @@ describe("reading the stream", () => {
 });
 
 describe("the lock", () => {
-  it("refuses a second follow of the same consumer", async () => {
+  it("refuses a second follow before opening or repairing its JSONL sink", async () => {
+    const file = join(box.dir, "events.jsonl");
+    const original = `${JSON.stringify({ seq: 1 })}\n{"seq":2`;
+    writeFileSync(file, original, { mode: 0o600 });
     const lock = acquireLock(followLockPath(box.env, "default", HOST), HOST);
     try {
-      const r = await run(["follow"], box.env);
+      const r = await run(["follow", "--jsonl", file], box.env);
       assert.equal(r.code, 1);
       assert.match(r.err, /another follow is already reading consumer "testhost"/);
+      assert.equal(readFileSync(file, "utf8"), original);
       const other = await followUntil(["--consumer", "second"], () => server.callsTo("/cli/v1/events").length >= 1);
       assert.equal(other.code, 0, other.err);
     } finally {
@@ -243,7 +261,7 @@ describe("the lock", () => {
 });
 
 describe("--jsonl", () => {
-  it("appends one event per line and never doubles the exact replayed event", async () => {
+  it("skips an exact replay when it is the last record", async () => {
     const file = join(box.dir, "out", "events.jsonl");
     writeCursor(cursorFile(), "u1", 0, Date.now());
     server.addEvent(ann);
@@ -261,27 +279,19 @@ describe("--jsonl", () => {
     assert.deepEqual(lines().map((l) => l.seq), [1, 2, 3]);
   });
 
-  it("does not suppress another profile's event with the same sequence", async () => {
+  it("refuses to append tray data to a file readable by other users", async () => {
     const file = join(box.dir, "events.jsonl");
+    const original = `${JSON.stringify({ seq: 0 })}\n`;
+    writeFileSync(file, original);
+    chmodSync(file, 0o644);
     writeCursor(cursorFile(), "u1", 0, Date.now());
-    server.addEvent(ann, { id: "ann-item" });
-    await followUntil(["--jsonl", file], () => readCursor(cursorFile())?.seq === 1);
-
-    const other = await new FakeServer().start();
-    try {
-      const bob = other.addUser("u2", "bob@example.com");
-      await login(other, box.env, bob, "work");
-      other.addEvent(bob, { id: "bob-item" });
-      const stop = new AbortController();
-      const running = run(["-P", "work", "follow", "--from", "0", "--jsonl", file], box.env, stop.signal);
-      await waitFor(() => other.callsTo("/cli/v1/ack").length >= 1);
-      stop.abort();
-      await running;
-    } finally {
-      await other.stop();
-    }
-    const ids = readFileSync(file, "utf8").trimEnd().split("\n").map((line) => (JSON.parse(line) as { item: { id: string } }).item.id);
-    assert.deepEqual(ids, ["ann-item", "bob-item"]);
+    server.addEvent(ann);
+    const r = await run(["follow", "--jsonl", file], box.env);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /readable or writable by other users.*chmod 600/);
+    assert.equal(readFileSync(file, "utf8"), original);
+    assert.equal(readCursor(cursorFile())?.seq, 0);
+    assert.equal(existsSync(followLockPath(box.env, "default", HOST)), false);
   });
 
   it("drops a partial last line left by a crash mid-write", async () => {

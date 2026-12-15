@@ -3,9 +3,10 @@
 Command-line client for [onetray](https://onetray.app): sign in with a device code and follow your tray from a terminal.
 
 `onetray follow` prints each new tray item as it arrives, or appends it to a JSON Lines file. It keeps a cursor,
-so after a restart, a sleep or a server outage it catches up from where it stopped, with nothing repeated and
-nothing skipped. Sign-ins are approved on the website, use short-lived tokens with a rotating refresh token, and
-can be revoked from the Accounts page at any time.
+so after a restart, a sleep or a server outage it catches up from where it stopped without skipping anything.
+The JSON Lines sink also avoids repeating the last delivered event; terminal output is at-least-once and may
+repeat that event after a crash. Sign-ins are approved on the website, use short-lived tokens with a rotating
+refresh token, and can be revoked from the Accounts page at any time.
 
 ## Install
 
@@ -90,7 +91,7 @@ characters removed. In the JSON Lines file each line is the event exactly as the
 
 | Option | Meaning |
 | --- | --- |
-| `--jsonl <file>` | append events to `<file>` (created 0600) instead of printing them |
+| `--jsonl <file>` | append events to `<file>` (created 0600; an existing file must also be 0600) instead of printing them |
 | `--consumer <name>` | the name this stream's cursor and acknowledgements are kept under (default: the host name) |
 | `--from <seq\|head>` | start after event `<seq>`, or from now with `head`, replacing the saved cursor |
 
@@ -106,8 +107,11 @@ On start, follow takes the first of:
 
 It then reads the events after the cursor, delivers each one, and saves the cursor after each delivery by
 writing a temporary file and renaming it over the old one. A crash between delivery and the save replays only
-that event; the JSON Lines sink recognises an event it already holds and skips it, and drops a partial last line
-left by a crash mid-write. When a read is complete it reports the cursor to the server (`ack`), best effort.
+that event. Terminal output may therefore print it again. The JSON Lines sink compares the replay with the last
+complete record and skips an exact match, and drops a partial last line left by a crash mid-write. Use one JSONL
+file per profile/server; stream identity is not stored in the file. Replay detection reads at most the last 1 MiB,
+so a record larger than that is not deduplicated. When a read is complete it reports the cursor to the server
+(`ack`), best effort.
 
 Only one follow runs per profile and consumer at a time: a second one exits with an error. A lock left by a
 process that no longer exists is taken over. To run two sinks side by side, give each its own `--consumer`:
@@ -169,7 +173,7 @@ writability probe is reported as not tested.
 | cursors and locks | `$XDG_STATE_HOME/onetray/<profile>/<consumer>.cursor` and `.lock` (default `~/.local/state/onetray/...`) |
 
 `ONETRAY_CONFIG_DIR` and `ONETRAY_STATE_DIR` replace the `onetray` directories. Tokens are never printed or
-logged; a profile file that other users can read is refused until it is `chmod 600` again.
+logged; a profile or JSONL file that other users can read is refused until it is `chmod 600` again.
 
 ## Exit codes
 

@@ -75,7 +75,10 @@ export class JsonlSink implements Sink {
       throw e;
     }
     try {
-      const size = fstatSync(fd).size;
+      const stat = fstatSync(fd);
+      const loose = process.platform === "win32" ? 0 : stat.mode & 0o077;
+      if (loose) throw new Error(`${this.path} is readable or writable by other users (mode ${loose.toString(8)}); run: chmod 600 ${this.path}`);
+      const size = stat.size;
       if (size > 0) {
         const chunk = tail(fd, size);
         let end = chunk.length;

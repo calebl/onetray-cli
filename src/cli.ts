@@ -7,10 +7,10 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { ApiError, Client, type Context, NetworkError, SignInRequired, pollDevice, startDevice } from "./api.js";
 import { readCursor } from "./cursor.js";
-import { ensureDir, errorCode, isStale, LockHeld, parseHolder, readIfExists, writeFileAtomic } from "./files.js";
+import { acquireLock, ensureDir, errorCode, isStale, type Lock, LockHeld, parseHolder, readIfExists, writeFileAtomic } from "./files.js";
 import { CursorAhead, follow } from "./follow.js";
 import { clean } from "./format.js";
-import { DEFAULT_PROFILE, type Env, NAME, configDir, profileStateDir } from "./paths.js";
+import { DEFAULT_PROFILE, type Env, NAME, configDir, followLockPath, profileStateDir } from "./paths.js";
 import { DEFAULT_SERVER, ProfileError, ProfileStore, checkProfileName, listProfiles, looseMode, normalizeServer, signInFrom } from "./profile.js";
 import { JsonlSink, type Sink, TerminalSink } from "./sinks.js";
 import { VERSION } from "./version.js";
@@ -65,7 +65,7 @@ Commands:
   logout     Revoke this sign-in on the server and remove its tokens
   whoami     Show who this profile is signed in as, the stream head and consumers
   follow     Print new tray items as they arrive, catching up from the saved cursor
-               --jsonl <file>   append each event as one JSON line to <file> instead
+               --jsonl <file>   append each event as one JSON line to a private file instead
                --consumer <n>   consumer name for the cursor and acknowledgements (default: host name)
                --from <seq|head>  start after this event (or from now), overriding the saved cursor
   doctor     Check this profile's files, tokens and server
@@ -247,11 +247,13 @@ async function runFollow(io: Io, profile: string, values: Record<string, string 
 
   const client = new Client(context(io), new ProfileStore(io.env, profile), dryRun);
   const jsonl = str(values.jsonl);
-  const sink: Sink = jsonl ? new JsonlSink(jsonl, dryRun, log) : new TerminalSink(io.out);
+  let lock: Lock | null = null;
+  let sink: Sink | null = null;
   try {
+    if (!dryRun) lock = acquireLock(followLockPath(io.env, profile, consumer), io.hostname);
+    sink = jsonl ? new JsonlSink(jsonl, dryRun, log) : new TerminalSink(io.out);
     return await follow(client, sink, {
       env: io.env,
-      hostname: io.hostname,
       profile,
       consumer,
       from,
@@ -267,7 +269,8 @@ async function runFollow(io: Io, profile: string, values: Record<string, string 
     }
     throw e;
   } finally {
-    sink.close();
+    sink?.close();
+    lock?.release();
   }
 }
 
