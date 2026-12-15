@@ -149,6 +149,7 @@ describe("reading the stream", () => {
 
   it("rejects an out-of-order event page before delivering or advancing", async () => {
     writeCursor(cursorFile(), "u1", 1, Date.now());
+    for (let i = 0; i < 3; i++) server.addEvent(ann);
     const event = (seq: number) => ({
       seq,
       event: "received",
@@ -346,7 +347,7 @@ describe("--jsonl", () => {
     writeCursor(cursorFile(), "u1", 1, Date.now());
     server.addEvent(ann);
     server.addEvent(ann);
-    writeFileSync(file, `${JSON.stringify({ seq: 1 })}\n{"seq":2,"ite`);
+    writeFileSync(file, `${JSON.stringify({ seq: 1 })}\n{"seq":2,"ite`, { mode: 0o600 });
     const r = await followUntil(["--jsonl", file], () => readCursor(cursorFile())?.seq === 2);
     assert.match(r.err, /dropping a partial last line/);
     const seqs = readFileSync(file, "utf8").trimEnd().split("\n").map((l) => (JSON.parse(l) as { seq: number }).seq);
@@ -370,7 +371,7 @@ describe("--dry-run", () => {
   it("reports that a partial line would be dropped without changing it", async () => {
     const file = join(box.dir, "events.jsonl");
     const original = `${JSON.stringify({ seq: 1 })}\n{"seq":2`;
-    writeFileSync(file, original);
+    writeFileSync(file, original, { mode: 0o600 });
     const r = await followUntil(["--dry-run", "--from", "0", "--jsonl", file], () => server.callsTo("/cli/v1/events").length >= 1);
     assert.match(r.err, /would drop a partial last line/);
     assert.equal(readFileSync(file, "utf8"), original);

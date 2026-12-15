@@ -101,8 +101,15 @@ describe("usage", () => {
     assert.match(bad.err, /--server is not an option of "follow"/);
     assert.equal((await run(["frobnicate"], box.env)).code, 2);
     assert.equal((await run(["toString"], box.env)).code, 2);
-    assert.match((await run(["follow", "--once"], box.env)).err, /--once is not an option of "follow"/);
-    assert.match((await run(["whoami", "--json"], box.env)).err, /--json is not an option of "whoami"/);
+    for (const [command, option] of [
+      ["follow", "--once"],
+      ["whoami", "--json"],
+    ] as const) {
+      const unsupported = await run([command, option], box.env);
+      assert.equal(unsupported.code, 2);
+      assert.match(unsupported.err, new RegExp(option));
+      assert.match(unsupported.err, /Run "onetray help" for usage/);
+    }
     assert.equal((await run(["follow", "--from", "yesterday"], box.env)).code, 2);
   });
 });
