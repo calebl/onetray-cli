@@ -1,0 +1,96 @@
+/** doctor, usage, and small helpers. */
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { defaultConsumer } from "../src/cli.js";
+import { clean } from "../src/format.js";
+import { configDir, stateDir } from "../src/paths.js";
+import { normalizeServer } from "../src/profile.js";
+import { FakeServer, type User } from "./fake-server.js";
+import { login, readProfile, run, type Sandbox, sandbox } from "./helpers.js";
+
+let server: FakeServer;
+let box: Sandbox;
+let ann: User;
+
+beforeEach(async () => {
+  server = await new FakeServer().start();
+  box = sandbox();
+  ann = server.addUser("u1", "ann@example.com");
+});
+
+afterEach(async () => {
+  await server.stop();
+  box.cleanup();
+});
+
+describe("doctor", () => {
+  it("passes for a signed-in profile and reports tokens by presence only", async () => {
+    await login(server, box.env, ann);
+    await run(["follow", "--once"], box.env);
+    const r = await run(["doctor"], box.env);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /^ok +profile file .*mode 0600$/m);
+    assert.match(r.out, /^ok +access token +present; ends /m);
+    assert.match(r.out, /^ok +cursor +testhost: after #0/m);
+    assert.match(r.out, /^ok +server reply +signed in as ann@example\.com/m);
+    const s = readProfile(box.env).signin!;
+    assert.ok(!r.out.includes(s.access_token) && !r.out.includes(s.refresh_token));
+  });
+
+  it("fails for a profile that is not set up", async () => {
+    const r = await run(["doctor"], box.env);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /^fail profile .*does not exist; run "onetray -P default login"/m);
+  });
+
+  it("fails when the server no longer accepts the sign-in", async () => {
+    await login(server, box.env, ann);
+    server.revokeAll();
+    const r = await run(["doctor"], box.env);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /^fail server reply .*login"$/m);
+  });
+});
+
+describe("usage", () => {
+  it("prints help, the version, and usage errors with exit 2", async () => {
+    assert.match((await run([], box.env)).out, /^onetray \d+\.\d+\.\d+: follow your onetray tray/);
+    assert.match((await run(["--version"], box.env)).out, /^\d+\.\d+\.\d+\n$/);
+    const bad = await run(["follow", "--server", "x"], box.env);
+    assert.equal(bad.code, 2);
+    assert.match(bad.err, /--server is not an option of "follow"/);
+    assert.equal((await run(["frobnicate"], box.env)).code, 2);
+    assert.equal((await run(["follow", "--limit", "500"], box.env)).code, 2);
+    assert.equal((await run(["follow", "--from", "yesterday"], box.env)).code, 2);
+  });
+});
+
+describe("helpers", () => {
+  it("derives a valid consumer name from the host name", () => {
+    assert.equal(defaultConsumer("laptop.local"), "laptop.local");
+    assert.equal(defaultConsumer("-my host!"), "my-host-");
+    assert.equal(defaultConsumer("..."), "terminal");
+    assert.equal(defaultConsumer("x".repeat(80)).length, 64);
+  });
+
+  it("normalizes server URLs", () => {
+    assert.equal(normalizeServer("https://onetray.app/"), "https://onetray.app");
+    assert.equal(normalizeServer("http://localhost:8787"), "http://localhost:8787");
+    assert.throws(() => normalizeServer("https://u:p@onetray.app"));
+    assert.throws(() => normalizeServer("ftp://onetray.app"));
+  });
+
+  it("follows the XDG base directories", () => {
+    assert.equal(configDir({ HOME: "/h" }), "/h/.config/onetray");
+    assert.equal(configDir({ HOME: "/h", XDG_CONFIG_HOME: "/x" }), "/x/onetray");
+    assert.equal(configDir({ HOME: "/h", XDG_CONFIG_HOME: "relative" }), "/h/.config/onetray");
+    assert.equal(stateDir({ HOME: "/h" }), "/h/.local/state/onetray");
+    assert.equal(stateDir({ HOME: "/h", XDG_STATE_HOME: "/s" }), "/s/onetray");
+  });
+
+  it("cleans text for one terminal line", () => {
+    assert.equal(clean("a\n\tb\u001b[2Jc"), "a b [2Jc");
+    assert.equal(clean("abcdef", 4), "abc…");
+    assert.equal(clean(null), "");
+  });
+});

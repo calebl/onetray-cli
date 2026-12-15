@@ -1,0 +1,329 @@
+/**
+ * The onetray command-line API (`/cli/v1`), as described in the server's "Command-line sign-ins" contract.
+ *
+ * The device login and the refresh exchange need no token. Everything else sends the access token as a bearer
+ * token. The access token is refreshed shortly before it ends and once on a 401 `invalid_token`. A refresh
+ * rotates the refresh token and the server treats a reused one as a replay that revokes the whole sign-in, so
+ * refreshes take a per-profile lock and re-read the profile first: a process that finds the tokens already
+ * rotated by another one adopts them instead of spending its stale refresh token.
+ */
+import { waitForLock } from "./files.js";
+import { type Env, refreshLockPath } from "./paths.js";
+import { type Profile, type ProfileStore, type SignIn, type TokenResponse, signInFrom } from "./profile.js";
+
+export interface Context {
+  env: Env;
+  hostname: string;
+  userAgent: string;
+  now(): number;
+}
+
+/** Refresh this long before the access token ends. */
+export const REFRESH_SKEW_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+const REFRESH_LOCK_WAIT_MS = 30_000;
+
+type Json = Record<string, unknown>;
+
+interface Reply {
+  status: number;
+  body: Json;
+  headers: Headers;
+}
+
+export class NetworkError extends Error {}
+
+/** An error answer from the server, with its OAuth-style `error` code and description when given. */
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string | undefined,
+    readonly description: string | undefined,
+    readonly body: Json,
+    readonly retryAfterSeconds: number | undefined,
+  ) {
+    super(`server answered ${status}${code ? ` ${code}` : ""}${description ? `: ${description}` : ""}`);
+  }
+}
+
+/** The sign-in is missing, revoked or past refreshing: the user must run `onetray login` again. */
+export class SignInRequired extends Error {}
+
+/** 410: the cursor is older than the stream keeps. Resuming after `keptAfter` accepts the gap. */
+export class StreamGap extends Error {
+  constructor(
+    readonly keptAfter: number,
+    readonly head: number,
+    description: string,
+  ) {
+    super(description);
+  }
+}
+
+function errorOf(r: Reply): ApiError {
+  const code = typeof r.body.error === "string" ? r.body.error : undefined;
+  const description = typeof r.body.error_description === "string" ? r.body.error_description : undefined;
+  const retry = Number(r.headers.get("retry-after"));
+  return new ApiError(r.status, code, description, r.body, Number.isFinite(retry) && retry > 0 ? retry : undefined);
+}
+
+async function call(ctx: Context, server: string, method: "GET" | "POST", path: string, opts: { body?: Json; token?: string } = {}): Promise<Reply> {
+  const headers: Record<string, string> = { accept: "application/json", "user-agent": ctx.userAgent };
+  if (opts.body) headers["content-type"] = "application/json";
+  if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+  let res: Response;
+  try {
+    res = await fetch(`${server}${path}`, {
+      method,
+      headers,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      redirect: "manual",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (e) {
+    const cause = e instanceof Error ? ((e.cause as Error | undefined)?.message ?? e.message) : String(e);
+    throw new NetworkError(`could not reach ${server}: ${cause}`);
+  }
+  const text = await res.text().catch(() => "");
+  if (res.status >= 300 && res.status < 400) {
+    // /cli must not sit behind a login page; a redirect here usually means it does.
+    throw new ApiError(res.status, "redirect", `${server}${path} redirected to ${res.headers.get("location") ?? "elsewhere"}; is /cli behind a login page?`, {}, undefined);
+  }
+  let body: Json = {};
+  try {
+    const v = JSON.parse(text) as unknown;
+    if (v && typeof v === "object" && !Array.isArray(v)) body = v as Json;
+  } catch {
+    if (res.status >= 400) body = { error_description: text.slice(0, 200) };
+  }
+  return { status: res.status, body, headers: res.headers };
+}
+
+function isTokenResponse(v: Json): v is Json & TokenResponse {
+  const user = v.user as Json | undefined;
+  return (
+    typeof v.access_token === "string" &&
+    typeof v.refresh_token === "string" &&
+    typeof v.expires_in === "number" &&
+    typeof v.refresh_token_expires_in === "number" &&
+    !!user &&
+    typeof user.id === "string" &&
+    typeof user.email === "string"
+  );
+}
+
+function tokenResponse(r: Reply): TokenResponse {
+  if (!isTokenResponse(r.body)) throw new ApiError(r.status, "bad_response", "the token response is missing fields", r.body, undefined);
+  return {
+    access_token: r.body.access_token,
+    token_type: typeof r.body.token_type === "string" ? r.body.token_type : "Bearer",
+    expires_in: r.body.expires_in,
+    refresh_token: r.body.refresh_token,
+    refresh_token_expires_in: r.body.refresh_token_expires_in,
+    scope: typeof r.body.scope === "string" ? r.body.scope : "",
+    token_id: typeof r.body.token_id === "string" ? r.body.token_id : "",
+    user: { id: r.body.user.id, email: r.body.user.email },
+  };
+}
+
+// ---- device login -------------------------------------------------------------------------------
+
+export interface DeviceStart {
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+}
+
+export async function startDevice(ctx: Context, server: string, label: string): Promise<DeviceStart> {
+  const r = await call(ctx, server, "POST", "/cli/v1/device", { body: { label } });
+  if (r.status !== 200) throw errorOf(r);
+  const b = r.body;
+  if (typeof b.device_code !== "string" || typeof b.user_code !== "string" || typeof b.verification_uri !== "string") {
+    throw new ApiError(r.status, "bad_response", "the device login response is missing fields", b, undefined);
+  }
+  return {
+    device_code: b.device_code,
+    user_code: b.user_code,
+    verification_uri: b.verification_uri,
+    expires_in: typeof b.expires_in === "number" ? b.expires_in : 600,
+    interval: typeof b.interval === "number" ? b.interval : 5,
+  };
+}
+
+export type DevicePoll = { status: "issued"; tokens: TokenResponse } | { status: string; description?: string };
+
+/** One poll of the device login: `issued`, or the server's error code (`authorization_pending`, `slow_down`, ...). */
+export async function pollDevice(ctx: Context, server: string, deviceCode: string): Promise<DevicePoll> {
+  const r = await call(ctx, server, "POST", "/cli/v1/device/token", { body: { device_code: deviceCode } });
+  if (r.status === 200) return { status: "issued", tokens: tokenResponse(r) };
+  if (r.status === 400 && typeof r.body.error === "string") {
+    return { status: r.body.error, description: typeof r.body.error_description === "string" ? r.body.error_description : undefined };
+  }
+  throw errorOf(r);
+}
+
+// ---- the signed-in client -----------------------------------------------------------------------
+
+export interface StreamItem {
+  id: string;
+  source: string;
+  kind: string;
+  kind_label: string | null;
+  author_name: string | null;
+  author_email: string | null;
+  title: string | null;
+  text: string | null;
+  text_is_excerpt: boolean;
+  url: string | null;
+  container_name: string | null;
+  created_at: string;
+  [field: string]: unknown;
+}
+
+export interface StreamEvent {
+  seq: number;
+  event: string;
+  via: string | null;
+  at: string;
+  item: StreamItem;
+}
+
+export interface EventsPage {
+  events: StreamEvent[];
+  head: number;
+  next: number;
+  has_more: boolean;
+  kept_after: number;
+}
+
+export interface ConsumerStatus {
+  name: string;
+  acked_through: number;
+  last_seen_at: string;
+  waiting: number;
+}
+
+export interface Whoami {
+  user: { id: string; email: string };
+  token: { id: string; label: string; scopes: string[]; created_at: string; expires_at: string };
+  head: number;
+  consumers: ConsumerStatus[];
+}
+
+function isEventsPage(v: Json): v is Json & EventsPage {
+  return (
+    Array.isArray(v.events) &&
+    v.events.every((e: unknown) => !!e && typeof e === "object" && Number.isSafeInteger((e as Json).seq) && !!(e as Json).item) &&
+    Number.isSafeInteger(v.head) &&
+    Number.isSafeInteger(v.next) &&
+    typeof v.has_more === "boolean"
+  );
+}
+
+export class Client {
+  private profile: Profile;
+
+  constructor(
+    readonly ctx: Context,
+    readonly store: ProfileStore,
+  ) {
+    const profile = store.read();
+    if (!profile?.signin) throw new SignInRequired(`profile "${store.name}" is not signed in`);
+    this.profile = profile;
+  }
+
+  get server(): string {
+    return this.profile.server;
+  }
+
+  get signin(): SignIn {
+    if (!this.profile.signin) throw new SignInRequired(`profile "${this.store.name}" is not signed in`);
+    return this.profile.signin;
+  }
+
+  /** The current sign-in, refreshed first when its access token ends within a minute. */
+  private async fresh(): Promise<SignIn> {
+    const s = this.signin;
+    if (Date.parse(s.expires_at) - this.ctx.now() > REFRESH_SKEW_MS) return s;
+    return this.refresh(s.refresh_token);
+  }
+
+  /**
+   * Exchange `stale` (the refresh token this process last saw) for new tokens. Under the profile's refresh lock,
+   * a profile whose refresh token already changed was rotated by another process, and its tokens are adopted.
+   */
+  async refresh(stale: string): Promise<SignIn> {
+    const lock = await waitForLock(refreshLockPath(this.ctx.env, this.store.name), this.ctx.hostname, REFRESH_LOCK_WAIT_MS);
+    try {
+      const current = this.store.read();
+      if (!current?.signin) throw new SignInRequired(`profile "${this.store.name}" was signed out`);
+      if (current.signin.refresh_token !== stale) {
+        this.profile = current;
+        return current.signin;
+      }
+      const r = await call(this.ctx, current.server, "POST", "/cli/v1/token", { body: { grant_type: "refresh_token", refresh_token: stale } });
+      if (r.status === 200) {
+        const signin = signInFrom(tokenResponse(r), current.signin.label, this.ctx.now(), current.signin.signed_in_at);
+        this.profile = { ...current, signin };
+        this.store.write(this.profile);
+        return signin;
+      }
+      if (r.status === 400 && r.body.error === "invalid_grant") {
+        // The sign-in is over (expired, revoked or replayed): drop its tokens so nothing presents them again.
+        this.profile = { server: current.server, signin: null };
+        this.store.write(this.profile);
+        const why = typeof r.body.error_description === "string" ? r.body.error_description : "the refresh token was refused";
+        throw new SignInRequired(why);
+      }
+      throw errorOf(r);
+    } finally {
+      lock.release();
+    }
+  }
+
+  /** A request with the access token; one 401 refreshes and retries, a second means signing in again. */
+  private async authed(method: "GET" | "POST", path: string, body?: Json): Promise<Reply> {
+    let s = await this.fresh();
+    let r = await call(this.ctx, this.server, method, path, { body, token: s.access_token });
+    if (r.status === 401) {
+      s = await this.refresh(s.refresh_token);
+      r = await call(this.ctx, this.server, method, path, { body, token: s.access_token });
+      if (r.status === 401) {
+        const why = typeof r.body.error_description === "string" ? r.body.error_description : "the access token was refused";
+        throw new SignInRequired(why);
+      }
+    }
+    return r;
+  }
+
+  async whoami(): Promise<Whoami> {
+    const r = await this.authed("GET", "/cli/v1/whoami");
+    if (r.status !== 200) throw errorOf(r);
+    return r.body as unknown as Whoami;
+  }
+
+  /** Events after `after`; throws StreamGap on a 410. */
+  async events(after: number, limit: number): Promise<EventsPage> {
+    const r = await this.authed("GET", `/cli/v1/events?after=${after}&limit=${limit}`);
+    if (r.status === 410) {
+      const desc = typeof r.body.error === "string" ? r.body.error : "this cursor is older than the stream keeps";
+      throw new StreamGap(Number(r.body.kept_after ?? 0), Number(r.body.head ?? 0), desc);
+    }
+    if (r.status !== 200) throw errorOf(r);
+    if (!isEventsPage(r.body)) throw new ApiError(r.status, "bad_response", "the events response is missing fields", r.body, undefined);
+    return { ...r.body, kept_after: Number(r.body.kept_after ?? 0) };
+  }
+
+  async ack(consumer: string, through: number): Promise<void> {
+    const r = await this.authed("POST", "/cli/v1/ack", { consumer, through });
+    if (r.status !== 200) throw errorOf(r);
+  }
+
+  /** Revoke this sign-in on the server. */
+  async logout(): Promise<void> {
+    const r = await this.authed("POST", "/cli/v1/logout", {});
+    if (r.status !== 200) throw errorOf(r);
+  }
+}
