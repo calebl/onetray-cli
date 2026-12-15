@@ -2,8 +2,8 @@
  * Small file primitives: atomic replacement and a lock file.
  *
  * Node has no flock, so a lock is a file created all at once (written to a temporary name, then hard-linked into
- * place, which fails if the lock exists) naming the process that holds it. A lock whose holder is a process on
- * this host that no longer exists is stale and is taken over.
+ * place, which fails if the lock exists) naming the process that holds it. A stale lock is reported for explicit
+ * removal rather than replaced automatically.
  */
 import { randomBytes } from "node:crypto";
 import {
@@ -96,11 +96,14 @@ export class LockHeld extends Error {
   constructor(
     readonly path: string,
     readonly holder: LockHolder | null,
+    readonly stale = false,
   ) {
     super(
-      holder
-        ? `${path} is held by process ${holder.pid} on ${holder.host} since ${holder.started}`
-        : `${path} is held by another process`,
+      stale
+        ? `${path} was left by a process that is gone; remove this lock file and try again`
+        : holder
+          ? `${path} is held by process ${holder.pid} on ${holder.host} since ${holder.started}`
+          : `${path} is held by another process`,
     );
   }
 }
@@ -132,7 +135,7 @@ function processAlive(pid: number): boolean {
   }
 }
 
-/** Whether a lock with this holder may be taken over: its process is gone (on this host), or it is unreadable. */
+/** Whether a lock was left by a process that is gone on this host, or is unreadable. */
 export function isStale(holder: LockHolder | null, host: string): boolean {
   if (!holder) return true;
   return holder.host === host && !processAlive(holder.pid);
@@ -163,28 +166,8 @@ export function acquireLock(path: string, host: string): Lock {
     const seen = readIfExists(path);
     if (seen === null) continue;
     const holder = parseHolder(seen);
-    if (!isStale(holder, host)) throw new LockHeld(path, holder);
-    const stale = tempName(path);
-    try {
-      renameSync(path, stale);
-    } catch (e) {
-      if (errorCode(e) === "ENOENT") continue;
-      throw e;
-    }
-    const moved = readIfExists(stale);
-    if (moved !== seen) {
-      try {
-        linkSync(stale, path);
-      } catch (e) {
-        if (errorCode(e) !== "EEXIST") throw e;
-      } finally {
-        rmSync(stale, { force: true });
-      }
-      const current = parseHolder(readIfExists(path));
-      if (current && !isStale(current, host)) throw new LockHeld(path, current);
-      continue;
-    }
-    rmSync(stale, { force: true });
+    if (isStale(holder, host)) throw new LockHeld(path, holder, true);
+    throw new LockHeld(path, holder);
   }
   throw new LockHeld(path, parseHolder(readIfExists(path)));
 }
@@ -196,7 +179,7 @@ export async function waitForLock(path: string, host: string, timeoutMs: number)
     try {
       return acquireLock(path, host);
     } catch (e) {
-      if (!(e instanceof LockHeld) || Date.now() >= deadline) throw e;
+      if (!(e instanceof LockHeld) || e.stale || Date.now() >= deadline) throw e;
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }

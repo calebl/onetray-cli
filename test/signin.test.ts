@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { chmodSync, readFileSync, statSync } from "node:fs";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { Client } from "../src/api.js";
-import { profilePath } from "../src/paths.js";
+import { acquireLock } from "../src/files.js";
+import { profilePath, refreshLockPath } from "../src/paths.js";
 import { ProfileStore } from "../src/profile.js";
 import { FakeServer, type User } from "./fake-server.js";
 import { HOST, login, readProfile, run, type Sandbox, sandbox, writeProfile } from "./helpers.js";
@@ -253,6 +254,32 @@ describe("tokens", () => {
 });
 
 describe("logout", () => {
+  it("waits for refresh serialization before clearing credentials", async () => {
+    await login(server, box.env, ann);
+    const held = acquireLock(refreshLockPath(box.env, "default"), HOST);
+    let settled = false;
+    try {
+      const running = run(["logout"], box.env).then((result) => {
+        settled = true;
+        return result;
+      });
+      const deadline = Date.now() + 3000;
+      while (server.callsTo("/cli/v1/logout").length === 0) {
+        if (Date.now() >= deadline) throw new Error("logout did not reach the server");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 75));
+      assert.equal(settled, false);
+      assert.ok(readProfile(box.env).signin);
+      held.release();
+      const r = await running;
+      assert.equal(r.code, 0, r.err);
+      assert.equal(readProfile(box.env).signin, null);
+    } finally {
+      held.release();
+    }
+  });
+
   it("revokes the sign-in on the server and removes the tokens", async () => {
     await login(server, box.env, ann);
     const r = await run(["logout"], box.env);

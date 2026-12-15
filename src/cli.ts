@@ -7,16 +7,17 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { ApiError, Client, type Context, NetworkError, SignInRequired, pollDevice, startDevice } from "./api.js";
 import { readCursor } from "./cursor.js";
-import { acquireLock, ensureDir, errorCode, isStale, type Lock, LockHeld, parseHolder, readIfExists, writeFileAtomic } from "./files.js";
+import { acquireLock, ensureDir, errorCode, isStale, type Lock, LockHeld, parseHolder, readIfExists, waitForLock, writeFileAtomic } from "./files.js";
 import { CursorAhead, follow } from "./follow.js";
 import { clean } from "./format.js";
-import { DEFAULT_PROFILE, type Env, NAME, configDir, followLockPath, profileStateDir } from "./paths.js";
+import { DEFAULT_PROFILE, type Env, NAME, configDir, followLockPath, profileStateDir, refreshLockPath } from "./paths.js";
 import { DEFAULT_SERVER, ProfileError, ProfileStore, checkProfileName, listProfiles, looseMode, normalizeServer, signInFrom } from "./profile.js";
 import { JsonlSink, type Sink, TerminalSink } from "./sinks.js";
 import { VERSION } from "./version.js";
 
 export const EXIT_USAGE = 2;
 export const EXIT_SIGN_IN = 3;
+const LOGOUT_LOCK_WAIT_MS = 30_000;
 
 export interface Io {
   env: Env;
@@ -204,7 +205,13 @@ async function logout(io: Io, profile: string, dryRun: boolean): Promise<number>
       throw e;
     }
   }
-  store.write({ server: existing.server, signin: null });
+  const lock = await waitForLock(refreshLockPath(io.env, profile), io.hostname, LOGOUT_LOCK_WAIT_MS);
+  try {
+    const current = store.read();
+    store.write({ server: current?.server ?? existing.server, signin: null });
+  } finally {
+    lock.release();
+  }
   if (problem) {
     io.err(`removed the tokens from this machine, but could not revoke the sign-in on the server (${problem}); revoke it on the Accounts page\n`);
     return 1;
@@ -266,7 +273,8 @@ async function runFollow(io: Io, profile: string, values: Record<string, string 
     });
   } catch (e) {
     if (e instanceof LockHeld) {
-      io.err(`another follow is already reading consumer "${consumer}" of profile "${profile}" (${e.message}); use --consumer <name> for a second stream\n`);
+      if (e.stale) io.err(`cannot follow consumer "${consumer}" of profile "${profile}": ${e.message}\n`);
+      else io.err(`another follow is already reading consumer "${consumer}" of profile "${profile}" (${e.message}); use --consumer <name> for a second stream\n`);
       return 1;
     }
     throw e;
@@ -356,7 +364,7 @@ async function doctor(io: Io, profile: string, dryRun: boolean): Promise<number>
   for (const f of lockEntries.filter((n) => n.endsWith(".lock")).sort()) {
     const holder = parseHolder(readIfExists(join(followLocks, f)));
     const name = f.slice(0, -".lock".length);
-    if (isStale(holder, io.hostname)) add("warn", "follow lock", `${name}: left by a process that is gone; the next follow takes it over`);
+    if (isStale(holder, io.hostname)) add("warn", "follow lock", `${name}: left by a process that is gone; remove ${join(followLocks, f)} before following again`);
     else add("ok", "follow lock", `${name}: held by process ${holder?.pid} on ${holder?.host} since ${holder?.started}`);
   }
 

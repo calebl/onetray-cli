@@ -113,8 +113,9 @@ file per profile/server; stream identity is not stored in the file. Replay detec
 so a record larger than that is not deduplicated. When a read is complete it reports the cursor to the server
 (`ack`), best effort.
 
-Only one follow runs per profile and consumer at a time: a second one exits with an error. A lock left by a
-process that no longer exists is taken over. To run two sinks side by side, give each its own `--consumer`:
+Only one follow runs per profile and consumer at a time: a second one exits with an error. If a process dies
+without removing its lock, the error names the stale lock file to remove before restarting. To run two sinks side
+by side, give each its own `--consumer`:
 
 ```sh
 onetray follow --consumer laptop-terminal

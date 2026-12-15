@@ -1,7 +1,7 @@
 /** follow: where it starts, the cursor and acknowledgements, paging, the gap, the lock, the file sink and dry-run. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { readCursor, writeCursor } from "../src/cursor.js";
@@ -271,12 +271,19 @@ describe("the lock", () => {
     }
   });
 
-  it("takes over a lock left by a process that is gone", async () => {
+  it("refuses a stale lock until its named file is removed", async () => {
     const gone = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"]).stdout.toString();
     const path = followLockPath(box.env, "default", HOST);
     writeCursor(cursorFile(), "u1", 0, Date.now());
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify({ pid: Number(gone), host: HOST, started: "", nonce: "old" }));
+    const stale = JSON.stringify({ pid: Number(gone), host: HOST, started: "", nonce: "old" });
+    writeFileSync(path, stale);
+    const refused = await run(["follow"], box.env);
+    assert.equal(refused.code, 1);
+    assert.match(refused.err, new RegExp(`remove this lock file`));
+    assert.equal(readFileSync(path, "utf8"), stale);
+
+    rmSync(path);
     const r = await followUntil([], () => server.callsTo("/cli/v1/events").length >= 1);
     assert.equal(r.code, 0, r.err);
     assert.equal(existsSync(path), false);
