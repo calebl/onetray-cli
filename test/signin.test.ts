@@ -50,6 +50,14 @@ describe("login", () => {
     for (const s of secrets()) assert.ok(!r.out.includes(s) && !r.err.includes(s), "a token was printed");
   });
 
+  it("treats inherited device-status names as unknown server values", async () => {
+    server.inject.push({ path: "/cli/v1/device/token", status: 400, body: { error: "toString" } });
+    const r = await run(["login", "--server", server.url], box.env);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /login failed: toString/);
+    assert.ok(!r.err.includes("function toString"));
+  });
+
   it("reports a denied login and saves nothing", async () => {
     server.autoApprove = { user: ann, pendingPolls: 0, deny: true };
     const r = await run(["login", "--server", server.url], box.env);
@@ -69,6 +77,17 @@ describe("login", () => {
     const r = await run(["login"], box.env);
     assert.equal(r.code, 1);
     assert.match(r.err, /already signed in as ann@example\.com/);
+  });
+
+  it("cleans persisted server identity in login and logout output", async () => {
+    const evil = server.addUser("u2", "Eve\u001b[31m\n@example.com");
+    await login(server, box.env, evil);
+    const again = await run(["login"], box.env);
+    const logout = await run(["--dry-run", "logout"], box.env);
+    for (const text of [again.err, logout.out]) {
+      assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f]/.test(text), JSON.stringify(text));
+      assert.match(text, /Eve \[31m @example\.com/);
+    }
   });
 
   it("--dry-run sends nothing", async () => {

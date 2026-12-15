@@ -13,17 +13,17 @@ import { formatEvent } from "./format.js";
 
 export interface Sink {
   describe(): string;
-  deliver(ev: StreamEvent): void;
+  deliver(ev: StreamEvent): Promise<void>;
   close(): void;
 }
 
 export class TerminalSink implements Sink {
-  constructor(private readonly out: (s: string) => void) {}
+  constructor(private readonly out: (s: string) => Promise<void>) {}
   describe(): string {
     return "the terminal";
   }
-  deliver(ev: StreamEvent): void {
-    this.out(formatEvent(ev));
+  async deliver(ev: StreamEvent): Promise<void> {
+    await this.out(formatEvent(ev));
   }
   close(): void {}
 }
@@ -108,7 +108,7 @@ export class JsonlSink implements Sink {
     else this.fd = fd;
   }
 
-  deliver(ev: StreamEvent): void {
+  async deliver(ev: StreamEvent): Promise<void> {
     if (isDeepStrictEqual(ev, this.lastEvent)) {
       this.log(`#${ev.seq} is already in ${this.path}; skipped`);
       return;

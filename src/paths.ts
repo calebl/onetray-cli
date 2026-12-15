@@ -56,5 +56,5 @@ export function cursorPath(env: Env, profile: string, consumer: string): string 
 
 /** Held by `follow` for as long as it runs, so one stream at a time reads each consumer's cursor. */
 export function followLockPath(env: Env, profile: string, consumer: string): string {
-  return join(profileStateDir(env, profile), `${consumer}.lock`);
+  return join(profileStateDir(env, profile), "follow-locks", `${consumer}.lock`);
 }

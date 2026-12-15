@@ -15,7 +15,6 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  unlinkSync,
   writeSync,
 } from "node:fs";
 import { dirname } from "node:path";
@@ -165,14 +164,27 @@ export function acquireLock(path: string, host: string): Lock {
     if (seen === null) continue;
     const holder = parseHolder(seen);
     if (!isStale(holder, host)) throw new LockHeld(path, holder);
-    // Stale: remove it, unless another process replaced it since it was read.
-    if (readIfExists(path) === seen) {
-      try {
-        unlinkSync(path);
-      } catch (e) {
-        if (errorCode(e) !== "ENOENT") throw e;
-      }
+    const stale = tempName(path);
+    try {
+      renameSync(path, stale);
+    } catch (e) {
+      if (errorCode(e) === "ENOENT") continue;
+      throw e;
     }
+    const moved = readIfExists(stale);
+    if (moved !== seen) {
+      try {
+        linkSync(stale, path);
+      } catch (e) {
+        if (errorCode(e) !== "EEXIST") throw e;
+      } finally {
+        rmSync(stale, { force: true });
+      }
+      const current = parseHolder(readIfExists(path));
+      if (current && !isStale(current, host)) throw new LockHeld(path, current);
+      continue;
+    }
+    rmSync(stale, { force: true });
   }
   throw new LockHeld(path, parseHolder(readIfExists(path)));
 }

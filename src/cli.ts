@@ -22,6 +22,7 @@ export interface Io {
   env: Env;
   out(s: string): void;
   err(s: string): void;
+  deliver(s: string): Promise<void>;
   hostname: string;
   now(): number;
   sleep(ms: number, signal: AbortSignal): Promise<void>;
@@ -91,7 +92,7 @@ function parse(argv: string[]) {
   }
   const [name, ...rest] = parsed.positionals;
   const command = (name ?? "help") as Command;
-  if (!(command in COMMAND_OPTIONS)) throw new UsageError(`unknown command "${name}"`);
+  if (!Object.hasOwn(COMMAND_OPTIONS, command)) throw new UsageError(`unknown command "${name}"`);
   if (rest.length && command !== "help") throw new UsageError(`unexpected argument "${rest[0]}"`);
   const allowed = new Set<string>([...Object.keys(GLOBAL_OPTIONS), ...Object.keys(COMMAND_OPTIONS[command])]);
   for (const t of parsed.tokens ?? []) {
@@ -127,7 +128,7 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
   const store = new ProfileStore(io.env, profile);
   const existing = store.read();
   if (existing?.signin) {
-    io.err(`profile "${profile}" is already signed in as ${existing.signin.user.email} on ${existing.server}; run "onetray -P ${profile} logout" first\n`);
+    io.err(`profile "${profile}" is already signed in as ${clean(existing.signin.user.email)} on ${existing.server}; run "onetray -P ${profile} logout" first\n`);
     return 1;
   }
   const server = normalizeServer(str(values.server) ?? existing?.server ?? DEFAULT_SERVER);
@@ -171,7 +172,8 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
       expired_token: "the code expired before it was approved",
       invalid_grant: "the server no longer knows this login",
     };
-    io.err(`login failed: ${why[poll.status] ?? clean(poll.status)}; run "onetray login" to try again\n`);
+    const reason = Object.hasOwn(why, poll.status) ? why[poll.status]! : clean(poll.status);
+    io.err(`login failed: ${reason}; run "onetray login" to try again\n`);
     return 1;
   }
   io.err(`login failed: the code expired before it was approved; run "onetray login" to try again\n`);
@@ -185,9 +187,9 @@ async function logout(io: Io, profile: string, dryRun: boolean): Promise<number>
     io.out(`profile "${profile}" is not signed in\n`);
     return 0;
   }
-  const who = `${existing.signin.user.email} on ${existing.server}`;
+  const who = `${clean(existing.signin.user.email)} on ${existing.server}`;
   if (dryRun) {
-    io.out(`[dry-run] would revoke the sign-in "${existing.signin.label}" (${who}) and remove its tokens\n`);
+    io.out(`[dry-run] would revoke the sign-in "${clean(existing.signin.label)}" (${who}) and remove its tokens\n`);
     return 0;
   }
   let problem = "";
@@ -251,7 +253,7 @@ async function runFollow(io: Io, profile: string, values: Record<string, string 
   let sink: Sink | null = null;
   try {
     if (!dryRun) lock = acquireLock(followLockPath(io.env, profile, consumer), io.hostname);
-    sink = jsonl ? new JsonlSink(jsonl, dryRun, log) : new TerminalSink(io.out);
+    sink = jsonl ? new JsonlSink(jsonl, dryRun, log) : new TerminalSink(io.deliver);
     return await follow(client, sink, {
       env: io.env,
       profile,
@@ -344,8 +346,15 @@ async function doctor(io: Io, profile: string, dryRun: boolean): Promise<number>
       add("fail", "cursor", (e as Error).message);
     }
   }
-  for (const f of entries.filter((n) => n.endsWith(".lock") && n !== "refresh.lock").sort()) {
-    const holder = parseHolder(readIfExists(join(state, f)));
+  const followLocks = join(state, "follow-locks");
+  let lockEntries: string[] = [];
+  try {
+    lockEntries = readdirSync(followLocks);
+  } catch (e) {
+    if (errorCode(e) !== "ENOENT") throw e;
+  }
+  for (const f of lockEntries.filter((n) => n.endsWith(".lock")).sort()) {
+    const holder = parseHolder(readIfExists(join(followLocks, f)));
     const name = f.slice(0, -".lock".length);
     if (isStale(holder, io.hostname)) add("warn", "follow lock", `${name}: left by a process that is gone; the next follow takes it over`);
     else add("ok", "follow lock", `${name}: held by process ${holder?.pid} on ${holder?.host} since ${holder?.started}`);

@@ -17,6 +17,7 @@
  */
 import { type Client, ApiError, NetworkError, StreamGap } from "./api.js";
 import { readCursor, writeCursor } from "./cursor.js";
+import { clean } from "./format.js";
 import { cursorPath, type Env } from "./paths.js";
 import type { Sink } from "./sinks.js";
 
@@ -93,7 +94,7 @@ export async function follow(client: Client, sink: Sink, o: FollowOptions): Prom
   // Pin a starting point that did not come from the file, so a restart resumes here rather than at a later head.
   if (!fromFile) save(cursor);
 
-  o.log(`${o.dryRun ? "[dry-run] " : ""}following ${me.user.email} on ${client.server} into ${sink.describe()} as consumer ${o.consumer}, after #${cursor} (${from})`);
+  o.log(`${o.dryRun ? "[dry-run] " : ""}following ${clean(me.user.email)} on ${client.server} into ${sink.describe()} as consumer ${o.consumer}, after #${cursor} (${from})`);
 
   let acked = consumer?.acked_through ?? -1;
   let failures = 0;
@@ -126,7 +127,7 @@ export async function follow(client: Client, sink: Sink, o: FollowOptions): Prom
     lastProblem = "";
 
     for (const ev of page.events) {
-      sink.deliver(ev);
+      await sink.deliver(ev);
       cursor = ev.seq;
       save(cursor);
     }

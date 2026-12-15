@@ -4,8 +4,9 @@ import { existsSync } from "node:fs";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { defaultConsumer } from "../src/cli.js";
 import { writeCursor } from "../src/cursor.js";
-import { clean } from "../src/format.js";
-import { cursorPath, configDir, profileStateDir, stateDir } from "../src/paths.js";
+import { acquireLock } from "../src/files.js";
+import { clean, formatEvent } from "../src/format.js";
+import { cursorPath, configDir, followLockPath, profileStateDir, refreshLockPath, stateDir } from "../src/paths.js";
 import { normalizeServer } from "../src/profile.js";
 import { FakeServer, type User } from "./fake-server.js";
 import { login, readProfile, run, type Sandbox, sandbox } from "./helpers.js";
@@ -53,6 +54,17 @@ describe("doctor", () => {
     assert.equal(existsSync(state), false);
   });
 
+  it("reports a consumer named refresh as a follow lock", async () => {
+    await login(server, box.env, ann);
+    const lock = acquireLock(followLockPath(box.env, "default", "refresh"), "testhost");
+    try {
+      const r = await run(["doctor"], box.env);
+      assert.match(r.out, /^ok +follow lock +refresh: held by process/m);
+    } finally {
+      lock.release();
+    }
+  });
+
   it("fails when the server no longer accepts the sign-in", async () => {
     await login(server, box.env, ann);
     server.revokeAll();
@@ -70,6 +82,7 @@ describe("usage", () => {
     assert.equal(bad.code, 2);
     assert.match(bad.err, /--server is not an option of "follow"/);
     assert.equal((await run(["frobnicate"], box.env)).code, 2);
+    assert.equal((await run(["toString"], box.env)).code, 2);
     assert.match((await run(["follow", "--once"], box.env)).err, /--once is not an option of "follow"/);
     assert.match((await run(["whoami", "--json"], box.env)).err, /--json is not an option of "whoami"/);
     assert.equal((await run(["follow", "--from", "yesterday"], box.env)).code, 2);
@@ -97,11 +110,36 @@ describe("helpers", () => {
     assert.equal(configDir({ HOME: "/h", XDG_CONFIG_HOME: "relative" }), "/h/.config/onetray");
     assert.equal(stateDir({ HOME: "/h" }), "/h/.local/state/onetray");
     assert.equal(stateDir({ HOME: "/h", XDG_STATE_HOME: "/s" }), "/s/onetray");
+    assert.notEqual(followLockPath({ HOME: "/h" }, "default", "refresh"), refreshLockPath({ HOME: "/h" }, "default"));
   });
 
   it("cleans text for one terminal line", () => {
     assert.equal(clean("a\n\tb\u001b[2Jc"), "a b [2Jc");
     assert.equal(clean("abcdef", 4), "abc…");
     assert.equal(clean(null), "");
+  });
+
+  it("does not use inherited event-note properties", () => {
+    const rendered = formatEvent({
+      seq: 1,
+      event: "toString",
+      via: null,
+      at: "2026-01-01T00:00:00Z",
+      item: {
+        id: "item-1",
+        source: "test",
+        kind: "mention",
+        kind_label: null,
+        author_name: null,
+        author_email: null,
+        title: null,
+        text: null,
+        text_is_excerpt: false,
+        url: null,
+        container_name: null,
+        created_at: "2026-01-01T00:00:00Z",
+      },
+    });
+    assert.equal(rendered, "#1 2026-01-01T00:00:00Z [test] someone mention\n");
   });
 });

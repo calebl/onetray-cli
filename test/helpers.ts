@@ -28,13 +28,14 @@ export interface Result {
 }
 
 /** Run the CLI in-process. Sleeps (device-login polling) return at once. */
-export async function run(args: string[], env: Env, signal?: AbortSignal): Promise<Result> {
+export async function run(args: string[], env: Env, signal?: AbortSignal, deliver?: (s: string) => Promise<void>): Promise<Result> {
   let out = "";
   let err = "";
   const code = await main(args, {
     env,
     out: (s) => (out += s),
     err: (s) => (err += s),
+    deliver: deliver ?? (async (s) => void (out += s)),
     hostname: HOST,
     now: () => Date.now(),
     sleep: async () => {},

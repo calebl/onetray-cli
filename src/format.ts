@@ -25,7 +25,8 @@ export function formatEvent(ev: StreamEvent): string {
   const what = clean(it.kind_label) || clean(it.kind) || "sent something";
   const where = clean(it.container_name);
   const when = clean(it.created_at || ev.at);
-  const lines = [`#${ev.seq} ${when} [${clean(it.source)}] ${who} ${what}${where ? ` in ${where}` : ""}${NOTES[ev.event] ?? ""}`];
+  const note = Object.hasOwn(NOTES, ev.event) ? NOTES[ev.event]! : "";
+  const lines = [`#${ev.seq} ${when} [${clean(it.source)}] ${who} ${what}${where ? ` in ${where}` : ""}${note}`];
   const title = clean(it.title, 200);
   if (title) lines.push(`  ${title}`);
   const text = clean(it.text, 300);

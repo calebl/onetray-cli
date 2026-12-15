@@ -1,14 +1,14 @@
 /** follow: where it starts, the cursor and acknowledgements, paging, the gap, the lock, the file sink and dry-run. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { readCursor, writeCursor } from "../src/cursor.js";
 import { acquireLock } from "../src/files.js";
 import { cursorPath, followLockPath } from "../src/paths.js";
 import { FakeServer, type User } from "./fake-server.js";
-import { HOST, login, run, type Sandbox, sandbox } from "./helpers.js";
+import { HOST, login, readProfile, run, type Sandbox, sandbox, writeProfile } from "./helpers.js";
 
 let server: FakeServer;
 let box: Sandbox;
@@ -160,12 +160,27 @@ describe("reading the stream", () => {
     assert.equal(readCursor(cursorFile())?.seq, 1);
   });
 
-  it("strips terminal control sequences from server text", async () => {
+  it("does not advance or acknowledge when terminal delivery fails", async () => {
     writeCursor(cursorFile(), "u1", 0, Date.now());
+    server.addEvent(ann);
+    const r = await run(["follow"], box.env, undefined, async () => {
+      throw new Error("stdout pipe closed");
+    });
+    assert.equal(r.code, 1);
+    assert.match(r.err, /stdout pipe closed/);
+    assert.equal(readCursor(cursorFile())?.seq, 0);
+    assert.equal(server.callsTo("/cli/v1/ack").length, 0);
+  });
+
+  it("strips terminal control sequences from server text and progress identity", async () => {
+    writeCursor(cursorFile(), "u1", 0, Date.now());
+    ann.email = "ann\u001b[31m\n@example.com";
     server.addEvent(ann, { title: "\u001b]0;pwned\u0007\u001b[31mred\u001b[0m", author_name: "Eve‮" });
     const r = await followUntil([], () => readCursor(cursorFile())?.seq === 1);
     assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f‮]/.test(r.out), JSON.stringify(r.out));
+    assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f]/.test(r.err), JSON.stringify(r.err));
     assert.match(r.out, /\]0;pwned \[31mred \[0m/);
+    assert.match(r.err, /ann \[31m @example\.com/);
   });
 
   it("rejects a gap boundary that does not move forward", async () => {
@@ -232,6 +247,13 @@ describe("reading the stream", () => {
 });
 
 describe("the lock", () => {
+  it("keeps consumer refresh separate from token refresh", async () => {
+    const profile = readProfile(box.env);
+    writeProfile(box.env, { ...profile, signin: { ...profile.signin!, expires_at: new Date(Date.now() - 1000).toISOString() } });
+    const r = await followUntil(["--consumer", "refresh"], () => server.callsTo("/cli/v1/token").length === 1 && server.callsTo("/cli/v1/events").length >= 1);
+    assert.equal(r.code, 0, r.err);
+  });
+
   it("refuses a second follow before opening or repairing its JSONL sink", async () => {
     const file = join(box.dir, "events.jsonl");
     const original = `${JSON.stringify({ seq: 1 })}\n{"seq":2`;
@@ -253,6 +275,7 @@ describe("the lock", () => {
     const gone = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"]).stdout.toString();
     const path = followLockPath(box.env, "default", HOST);
     writeCursor(cursorFile(), "u1", 0, Date.now());
+    mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, JSON.stringify({ pid: Number(gone), host: HOST, started: "", nonce: "old" }));
     const r = await followUntil([], () => server.callsTo("/cli/v1/events").length >= 1);
     assert.equal(r.code, 0, r.err);
