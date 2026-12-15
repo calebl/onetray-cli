@@ -30,6 +30,11 @@ export interface Profile {
   signin: SignIn | null;
 }
 
+export function sameSignIn(left: SignIn | null | undefined, right: SignIn | null | undefined): boolean {
+  if (!left || !right) return left === right;
+  return left.token_id === right.token_id && left.refresh_token === right.refresh_token;
+}
+
 /** The server's OAuth-shaped token response, from the device login or a refresh. */
 export interface TokenResponse {
   access_token: string;

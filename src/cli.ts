@@ -11,13 +11,13 @@ import { acquireLock, ensureDir, errorCode, isStale, type Lock, LockHeld, parseH
 import { CursorAhead, follow } from "./follow.js";
 import { clean } from "./format.js";
 import { DEFAULT_PROFILE, type Env, NAME, configDir, followLockPath, profileStateDir, refreshLockPath } from "./paths.js";
-import { DEFAULT_SERVER, ProfileError, ProfileStore, checkProfileName, listProfiles, looseMode, normalizeServer, signInFrom } from "./profile.js";
+import { DEFAULT_SERVER, ProfileError, ProfileStore, checkProfileName, listProfiles, looseMode, normalizeServer, sameSignIn, signInFrom } from "./profile.js";
 import { JsonlSink, type Sink, TerminalSink } from "./sinks.js";
 import { VERSION } from "./version.js";
 
 export const EXIT_USAGE = 2;
 export const EXIT_SIGN_IN = 3;
-const LOGOUT_LOCK_WAIT_MS = 30_000;
+const SIGNIN_LOCK_WAIT_MS = 30_000;
 
 export interface Io {
   env: Env;
@@ -159,7 +159,17 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
       continue;
     }
     if (poll.status === "issued" && "tokens" in poll) {
-      store.write({ server, signin: signInFrom(poll.tokens, label, io.now()) });
+      const lock = await waitForLock(refreshLockPath(io.env, profile), io.hostname, SIGNIN_LOCK_WAIT_MS);
+      try {
+        const current = store.read();
+        if (current?.signin) {
+          io.err(`profile "${profile}" was signed in as ${clean(current.signin.user.email)} while this login was waiting; the new sign-in was not saved\n`);
+          return 1;
+        }
+        store.write({ server, signin: signInFrom(poll.tokens, label, io.now()) });
+      } finally {
+        lock.release();
+      }
       io.out(`Signed in as ${clean(poll.tokens.user.email)} on ${server} (profile "${profile}")\n`);
       return 0;
     }
@@ -194,21 +204,25 @@ async function logout(io: Io, profile: string, dryRun: boolean): Promise<number>
     return 0;
   }
   let problem = "";
+  const client = new Client(context(io), store);
+  let actedOn = client.signin;
   try {
-    await new Client(context(io), store).logout();
+    await client.logout();
+    actedOn = client.signin;
   } catch (e) {
     if (e instanceof SignInRequired) {
       // Already revoked or ended: there is nothing left to revoke.
     } else if (e instanceof ApiError || e instanceof NetworkError) {
       problem = e.message;
+      actedOn = client.signin;
     } else {
       throw e;
     }
   }
-  const lock = await waitForLock(refreshLockPath(io.env, profile), io.hostname, LOGOUT_LOCK_WAIT_MS);
+  const lock = await waitForLock(refreshLockPath(io.env, profile), io.hostname, SIGNIN_LOCK_WAIT_MS);
   try {
     const current = store.read();
-    store.write({ server: current?.server ?? existing.server, signin: null });
+    if (current?.signin && sameSignIn(current.signin, actedOn)) store.write({ server: current.server, signin: null });
   } finally {
     lock.release();
   }
@@ -354,6 +368,14 @@ async function doctor(io: Io, profile: string, dryRun: boolean): Promise<number>
       add("fail", "cursor", (e as Error).message);
     }
   }
+  const refreshPath = refreshLockPath(io.env, profile);
+  const refreshHolderText = readIfExists(refreshPath);
+  if (refreshHolderText !== null) {
+    const holder = parseHolder(refreshHolderText);
+    if (isStale(holder, io.hostname)) add("warn", "refresh lock", `left by a process that is gone; remove ${refreshPath} before refreshing again`);
+    else add("ok", "refresh lock", `held by process ${holder?.pid} on ${holder?.host} since ${holder?.started}`);
+  }
+
   const followLocks = join(state, "follow-locks");
   let lockEntries: string[] = [];
   try {
@@ -370,7 +392,7 @@ async function doctor(io: Io, profile: string, dryRun: boolean): Promise<number>
 
   if (signedIn) {
     try {
-      const me = await new Client(context(io), store, dryRun).whoami();
+      const me = await new Client(context(io), store, dryRun || refreshHolderText !== null).whoami();
       add("ok", "server reply", `signed in as ${clean(me.user.email)}; stream head #${me.head}; ${me.consumers.length} consumer(s)`);
     } catch (e) {
       if (!(e instanceof SignInRequired || e instanceof ApiError || e instanceof NetworkError)) throw e;

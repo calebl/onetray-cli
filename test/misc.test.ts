@@ -1,6 +1,7 @@
 /** doctor, usage, and small helpers. */
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { defaultConsumer } from "../src/cli.js";
 import { writeCursor } from "../src/cursor.js";
@@ -52,6 +53,23 @@ describe("doctor", () => {
     assert.equal(r.code, 1);
     assert.match(r.out, /state directory .*not tested \(dry run\)/);
     assert.equal(existsSync(state), false);
+  });
+
+  it("reports live and stale refresh locks", async () => {
+    await login(server, box.env, ann);
+    const path = refreshLockPath(box.env, "default");
+    const lock = acquireLock(path, "testhost");
+    try {
+      const live = await run(["doctor"], box.env);
+      assert.match(live.out, /^ok +refresh lock +held by process/m);
+    } finally {
+      lock.release();
+    }
+
+    const gone = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"]).stdout.toString();
+    writeFileSync(path, JSON.stringify({ pid: Number(gone), host: "testhost", started: "", nonce: "old" }));
+    const stale = await run(["doctor"], box.env);
+    assert.match(stale.out, new RegExp(`^warn +refresh lock +.*remove ${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "m"));
   });
 
   it("reports a consumer named refresh as a follow lock", async () => {

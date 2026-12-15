@@ -9,7 +9,7 @@
  */
 import { waitForLock } from "./files.js";
 import { type Env, refreshLockPath } from "./paths.js";
-import { type Profile, type ProfileStore, type SignIn, type TokenResponse, signInFrom } from "./profile.js";
+import { type Profile, type ProfileStore, type SignIn, type TokenResponse, sameSignIn, signInFrom } from "./profile.js";
 
 export interface Context {
   env: Env;
@@ -366,19 +366,46 @@ export class Client {
         secrets: [current.signin.access_token, current.signin.refresh_token],
       });
       if (r.status === 200) {
+        const latest = this.store.read();
+        if (!latest?.signin || !sameSignIn(latest.signin, current.signin)) {
+          if (latest?.signin) {
+            this.profile = latest;
+            return latest.signin;
+          }
+          throw new SignInRequired(`profile "${this.store.name}" was signed out`);
+        }
         const signin = signInFrom(tokenResponse(r), current.signin.label, this.ctx.now(), current.signin.signed_in_at);
-        this.profile = { ...current, signin };
+        this.profile = { ...latest, signin };
         this.store.write(this.profile);
         return signin;
       }
       if (r.status === 400 && r.body.error === "invalid_grant") {
-        // The sign-in is over (expired, revoked or replayed): drop its tokens so nothing presents them again.
-        this.profile = { server: current.server, signin: null };
-        this.store.write(this.profile);
+        const latest = this.store.read();
+        if (latest?.signin && sameSignIn(latest.signin, current.signin)) {
+          this.profile = { server: latest.server, signin: null };
+          this.store.write(this.profile);
+        } else if (latest) {
+          this.profile = latest;
+        }
         const why = typeof r.body.error_description === "string" ? r.body.error_description : "the refresh token was refused";
         throw new SignInRequired(why);
       }
       throw errorOf(r);
+    } finally {
+      lock.release();
+    }
+  }
+
+  private async clearIfCurrent(target: SignIn): Promise<void> {
+    const lock = await waitForLock(refreshLockPath(this.ctx.env, this.store.name), this.ctx.hostname, REFRESH_LOCK_WAIT_MS);
+    try {
+      const current = this.store.read();
+      if (current?.signin && sameSignIn(current.signin, target)) {
+        this.profile = { server: current.server, signin: null };
+        this.store.write(this.profile);
+      } else if (current) {
+        this.profile = current;
+      }
     } finally {
       lock.release();
     }
@@ -404,8 +431,7 @@ export class Client {
         secrets: [s.access_token, s.refresh_token],
       });
       if (r.status === 401) {
-        this.profile = { server: this.profile.server, signin: null };
-        this.store.write(this.profile);
+        await this.clearIfCurrent(s);
         const why = typeof r.body.error_description === "string" ? r.body.error_description : "the access token was refused";
         throw new SignInRequired(why);
       }

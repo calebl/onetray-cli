@@ -280,6 +280,30 @@ describe("logout", () => {
     }
   });
 
+  it("does not clear a newer sign-in completed while logout waits", async () => {
+    await login(server, box.env, ann);
+    const bob = server.addUser("u2", "bob@example.com");
+    await login(server, box.env, bob, "work");
+    const newer = readProfile(box.env, "work");
+    const held = acquireLock(refreshLockPath(box.env, "default"), HOST);
+    try {
+      const running = run(["logout"], box.env);
+      const deadline = Date.now() + 3000;
+      while (server.callsTo("/cli/v1/logout").length === 0) {
+        if (Date.now() >= deadline) throw new Error("logout did not reach the server");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      writeProfile(box.env, newer);
+      held.release();
+      const r = await running;
+      assert.equal(r.code, 0, r.err);
+      assert.equal(readProfile(box.env).signin?.user.email, "bob@example.com");
+      assert.equal(readProfile(box.env).signin?.refresh_token, newer.signin?.refresh_token);
+    } finally {
+      held.release();
+    }
+  });
+
   it("revokes the sign-in on the server and removes the tokens", async () => {
     await login(server, box.env, ann);
     const r = await run(["logout"], box.env);
