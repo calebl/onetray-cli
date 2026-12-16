@@ -10,6 +10,15 @@ import { type Env, NAME, profilePath, profilesDir } from "./paths.js";
 
 export const DEFAULT_SERVER = "https://onetray.app";
 
+/**
+ * Which sign-in a set of tokens belongs to: the server it was made on and the token id the device login issued.
+ * A refresh rotates the tokens (a new credential generation) but keeps the lineage; only a new login starts another.
+ */
+export interface Lineage {
+  server: string;
+  token_id: string;
+}
+
 export interface SignIn {
   access_token: string;
   refresh_token: string;
@@ -23,6 +32,8 @@ export interface SignIn {
   user: { id: string; email: string };
   label: string;
   signed_in_at: string;
+  /** Recorded at login and carried through every refresh. */
+  lineage: Lineage;
 }
 
 export interface Profile {
@@ -30,9 +41,15 @@ export interface Profile {
   signin: SignIn | null;
 }
 
+/** The same credential generation: the same sign-in, not yet rotated since. */
 export function sameSignIn(left: SignIn | null | undefined, right: SignIn | null | undefined): boolean {
   if (!left || !right) return left === right;
   return left.token_id === right.token_id && left.refresh_token === right.refresh_token;
+}
+
+/** The same sign-in, in this generation or a rotation of it; a new login on the same profile is not. */
+export function sameLineage(left: Lineage, right: Lineage): boolean {
+  return left.server === right.server && left.token_id === right.token_id;
 }
 
 /** The server's OAuth-shaped token response, from the device login or a refresh. */
@@ -75,7 +92,8 @@ export function normalizeServer(raw: string): string {
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
-export function signInFrom(tokens: TokenResponse, label: string, now: number, signedInAt?: string): SignIn {
+/** A sign-in from a token response: a new login's lineage, or for a refresh the lineage of the sign-in it rotates. */
+export function signInFrom(tokens: TokenResponse, label: string, now: number, lineage: Lineage, signedInAt?: string): SignIn {
   return {
     access_token: tokens.access_token,
     refresh_token: tokens.refresh_token,
@@ -87,10 +105,18 @@ export function signInFrom(tokens: TokenResponse, label: string, now: number, si
     user: { id: tokens.user.id, email: tokens.user.email },
     label,
     signed_in_at: signedInAt ?? new Date(now).toISOString(),
+    lineage: { server: lineage.server, token_id: lineage.token_id },
   };
 }
 
-function isSignIn(v: unknown): v is SignIn {
+function isLineage(v: unknown): v is Lineage {
+  if (!v || typeof v !== "object") return false;
+  const l = v as Record<string, unknown>;
+  return typeof l.server === "string" && typeof l.token_id === "string";
+}
+
+/** A saved sign-in's required fields; `lineage` may be missing from a file written before it was recorded. */
+function isSignIn(v: unknown): v is Omit<SignIn, "lineage"> & { lineage?: unknown } {
   if (!v || typeof v !== "object") return false;
   const s = v as Record<string, unknown>;
   const user = s.user as Record<string, unknown> | undefined;
@@ -138,7 +164,12 @@ export class ProfileStore {
     }
     const o = (v ?? {}) as Record<string, unknown>;
     if (typeof o.server !== "string") throw new ProfileError(`${this.path} has no server`);
-    return { server: o.server, signin: isSignIn(o.signin) ? o.signin : null };
+    if (!isSignIn(o.signin)) return { server: o.server, signin: null };
+    const s = o.signin;
+    // A file written before lineage was recorded derives it the same way login records it: from the profile's
+    // server and the sign-in's token id, which a refresh keeps. The next write of the profile saves it.
+    const lineage = isLineage(s.lineage) ? s.lineage : { server: o.server, token_id: typeof s.token_id === "string" ? s.token_id : "" };
+    return { server: o.server, signin: { ...s, lineage: { server: lineage.server, token_id: lineage.token_id } } };
   }
 
   write(profile: Profile): void {

@@ -9,7 +9,7 @@
  */
 import { waitForLock } from "./files.js";
 import { type Env, refreshLockPath } from "./paths.js";
-import { type Profile, type ProfileStore, type SignIn, type TokenResponse, sameSignIn, signInFrom } from "./profile.js";
+import { type Lineage, type Profile, type ProfileStore, type SignIn, type TokenResponse, sameLineage, sameSignIn, signInFrom } from "./profile.js";
 
 export interface Context {
   env: Env;
@@ -340,6 +340,8 @@ function isWhoami(v: Json): v is Json & Whoami {
 
 export class Client {
   private profile: Profile;
+  /** The sign-in this client was made for. It follows that sign-in's rotations but never a later login. */
+  readonly lineage: Lineage;
 
   constructor(
     readonly ctx: Context,
@@ -349,6 +351,23 @@ export class Client {
     const profile = store.read();
     if (!profile?.signin) throw new SignInRequired(`profile "${store.name}" is not signed in`);
     this.profile = profile;
+    this.lineage = profile.signin.lineage;
+  }
+
+  /**
+   * Adopt `profile` when it holds this client's sign-in, perhaps rotated by another process. Without one, or with
+   * a sign-in made by a later login, this client's sign-in has ended and its operation must not go on with another.
+   */
+  private adopt(profile: Profile | null): SignIn {
+    if (!profile?.signin || !sameLineage(profile.signin.lineage, this.lineage)) {
+      throw new SignInRequired(`profile "${this.store.name}" was signed out`);
+    }
+    this.profile = profile;
+    return profile.signin;
+  }
+
+  private ours(profile: Profile | null): profile is Profile & { signin: SignIn } {
+    return !!profile?.signin && sameLineage(profile.signin.lineage, this.lineage);
   }
 
   get server(): string {
@@ -369,42 +388,32 @@ export class Client {
 
   /**
    * Exchange `stale` (the refresh token this process last saw) for new tokens. Under the profile's refresh lock,
-   * a profile whose refresh token already changed was rotated by another process, and its tokens are adopted.
+   * a profile whose refresh token already changed was rotated by another process, and its tokens are adopted,
+   * but only within this client's sign-in: after a logout and a new login on the profile, this throws
+   * SignInRequired rather than carrying on with the new sign-in.
    */
   async refresh(stale: string): Promise<SignIn> {
     const lock = await waitForLock(refreshLockPath(this.ctx.env, this.store.name), this.ctx.hostname, REFRESH_LOCK_WAIT_MS);
     try {
-      const current = this.store.read();
-      if (!current?.signin) throw new SignInRequired(`profile "${this.store.name}" was signed out`);
-      if (current.signin.refresh_token !== stale) {
-        this.profile = current;
-        return current.signin;
-      }
-      const r = await call(this.ctx, current.server, "POST", "/cli/v1/token", {
+      const current = this.adopt(this.store.read());
+      if (current.refresh_token !== stale) return current;
+      const r = await call(this.ctx, this.server, "POST", "/cli/v1/token", {
         body: { grant_type: "refresh_token", refresh_token: stale },
-        secrets: [current.signin.access_token, current.signin.refresh_token],
+        secrets: [current.access_token, current.refresh_token],
       });
       if (r.status === 200) {
         const latest = this.store.read();
-        if (!latest?.signin || !sameSignIn(latest.signin, current.signin)) {
-          if (latest?.signin) {
-            this.profile = latest;
-            return latest.signin;
-          }
-          throw new SignInRequired(`profile "${this.store.name}" was signed out`);
-        }
-        const signin = signInFrom(tokenResponse(r), current.signin.label, this.ctx.now(), current.signin.signed_in_at);
+        if (!latest?.signin || !sameSignIn(latest.signin, current)) return this.adopt(latest);
+        const signin = signInFrom(tokenResponse(r), current.label, this.ctx.now(), current.lineage, current.signed_in_at);
         this.profile = { ...latest, signin };
         this.store.write(this.profile);
         return signin;
       }
       if (r.status === 400 && r.body.error === "invalid_grant") {
         const latest = this.store.read();
-        if (latest?.signin && sameSignIn(latest.signin, current.signin)) {
+        if (this.ours(latest)) {
           this.profile = { server: latest.server, signin: null };
           this.store.write(this.profile);
-        } else if (latest) {
-          this.profile = latest;
         }
         const why = typeof r.body.error_description === "string" ? r.body.error_description : "the refresh token was refused";
         throw new SignInRequired(why);
@@ -422,7 +431,7 @@ export class Client {
       if (current?.signin && sameSignIn(current.signin, target)) {
         this.profile = { server: current.server, signin: null };
         this.store.write(this.profile);
-      } else if (current) {
+      } else if (this.ours(current)) {
         this.profile = current;
       }
     } finally {

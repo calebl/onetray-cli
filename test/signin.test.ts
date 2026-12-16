@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { Client } from "../src/api.js";
 import { acquireLock } from "../src/files.js";
 import { profilePath, refreshLockPath } from "../src/paths.js";
-import { ProfileStore } from "../src/profile.js";
+import { type Profile, ProfileStore } from "../src/profile.js";
 import { FakeServer, type User } from "./fake-server.js";
 import { HOST, login, readProfile, run, type Sandbox, sandbox, writeProfile } from "./helpers.js";
 
@@ -28,6 +28,23 @@ afterEach(async () => {
 function secrets(): [string, string] {
   const s = readProfile(box.env).signin!;
   return [s.access_token, s.refresh_token];
+}
+
+async function untilCalled(path: string): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (server.callsTo(path).length === 0) {
+    if (Date.now() >= deadline) throw new Error(`nothing reached ${path}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/** What another process's logout and new login on `profile` leave behind: the old sign-in revoked, a new one saved. */
+async function replaceSignIn(user: User, profile = "default"): Promise<Profile> {
+  server.signins.get(readProfile(box.env, profile).signin!.token_id)!.revoked = true;
+  await login(server, box.env, user, "elsewhere");
+  const newer = readProfile(box.env, "elsewhere");
+  writeProfile(box.env, newer, profile);
+  return newer;
 }
 
 describe("login", () => {
@@ -385,5 +402,92 @@ describe("logout", () => {
     assert.match(r.out, /\[dry-run\] would revoke/);
     assert.equal(server.callsTo("/cli/v1/logout").length, 0);
     assert.ok(readProfile(box.env).signin);
+  });
+});
+
+describe("sign-in lineage", () => {
+  it("does not retry a command with a sign-in made while it waited to refresh", async () => {
+    await login(server, box.env, ann);
+    server.expireAccessTokens();
+    const held = acquireLock(refreshLockPath(box.env, "default"), HOST);
+    try {
+      const running = run(["whoami"], box.env);
+      await untilCalled("/cli/v1/whoami");
+      const newer = await replaceSignIn(ann);
+      held.release();
+      const r = await running;
+      assert.equal(r.code, 3);
+      assert.match(r.err, /profile "default" was signed out; sign in again with "onetray -P default login"/);
+      assert.equal(server.callsTo("/cli/v1/whoami").length, 1);
+      assert.equal(server.callsTo("/cli/v1/token").length, 0);
+      assert.deepEqual(readProfile(box.env), newer);
+    } finally {
+      held.release();
+    }
+  });
+
+  it("logout does not revoke or remove a sign-in made while it waited to refresh", async () => {
+    await login(server, box.env, ann);
+    server.expireAccessTokens();
+    const held = acquireLock(refreshLockPath(box.env, "default"), HOST);
+    try {
+      const running = run(["logout"], box.env);
+      await untilCalled("/cli/v1/logout");
+      const newer = await replaceSignIn(ann);
+      held.release();
+      const r = await running;
+      assert.equal(r.code, 0, r.err);
+      assert.equal(server.callsTo("/cli/v1/logout").length, 1);
+      assert.equal(server.callsTo("/cli/v1/token").length, 0);
+      assert.equal(server.signins.get(newer.signin!.token_id)?.revoked, false);
+      assert.deepEqual(readProfile(box.env), newer);
+    } finally {
+      held.release();
+    }
+  });
+
+  it("logout removes its sign-in even after another process rotated it", async () => {
+    await login(server, box.env, ann);
+    const before = readProfile(box.env);
+    // Another process, holding the refresh lock, has rotated the tokens on the server but not yet saved them.
+    writeProfile(box.env, before, "rotator");
+    const ctx = { env: box.env, hostname: HOST, userAgent: "test", now: () => Date.now() };
+    await new Client(ctx, new ProfileStore(box.env, "rotator")).refresh(before.signin!.refresh_token);
+    const rotated = readProfile(box.env, "rotator");
+    assert.notEqual(rotated.signin!.refresh_token, before.signin!.refresh_token);
+    const held = acquireLock(refreshLockPath(box.env, "default"), HOST);
+    try {
+      const running = run(["logout"], box.env);
+      await untilCalled("/cli/v1/logout");
+      writeProfile(box.env, rotated);
+      held.release();
+      const r = await running;
+      assert.equal(r.code, 0, r.err);
+      assert.match(r.out, /Signed out ann@example\.com/);
+      assert.equal(server.signins.get(before.signin!.token_id)?.revoked, true);
+      assert.equal(readProfile(box.env).signin, null);
+    } finally {
+      held.release();
+    }
+  });
+
+  it("loads a sign-in saved before lineage was recorded, and saves its lineage on the next refresh", async () => {
+    await login(server, box.env, ann);
+    const path = profilePath(box.env, "default");
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    delete saved.signin.lineage;
+    saved.signin.expires_at = new Date(Date.now() - 1000).toISOString();
+    writeFileSync(path, `${JSON.stringify(saved, null, 2)}\n`);
+    const lineage = { server: server.url, token_id: saved.signin.token_id };
+    assert.deepEqual(readProfile(box.env).signin?.lineage, lineage);
+
+    const r = await run(["whoami"], box.env);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(server.callsTo("/cli/v1/token").length, 1);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).signin.lineage, lineage);
+
+    const out = await run(["logout"], box.env);
+    assert.equal(out.code, 0, out.err);
+    assert.equal(readProfile(box.env).signin, null);
   });
 });
