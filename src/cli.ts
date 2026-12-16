@@ -11,7 +11,7 @@ import { acquireLock, ensureDir, errorCode, isStale, type Lock, LockHeld, parseH
 import { CursorAhead, follow } from "./follow.js";
 import { clean } from "./format.js";
 import { DEFAULT_PROFILE, type Env, NAME, configDir, followLockPath, profileStateDir, refreshLockPath } from "./paths.js";
-import { DEFAULT_SERVER, ProfileError, ProfileStore, checkProfileName, listProfiles, looseMode, normalizeServer, sameSignIn, signInFrom } from "./profile.js";
+import { DEFAULT_SERVER, ProfileError, ProfileStore, checkProfileName, listProfiles, looseMode, normalizeServer, sameLineage, signInFrom } from "./profile.js";
 import { JsonlSink, type Sink, TerminalSink } from "./sinks.js";
 import { VERSION } from "./version.js";
 
@@ -169,7 +169,7 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
         continue;
       }
       if (poll.status === "issued" && "tokens" in poll) {
-        store.write({ server, signin: signInFrom(poll.tokens, label, io.now()) });
+        store.write({ server, signin: signInFrom(poll.tokens, label, io.now(), { server, token_id: poll.tokens.token_id }) });
         io.out(`Signed in as ${clean(poll.tokens.user.email)} on ${server} (profile "${profile}")\n`);
         return 0;
       }
@@ -208,24 +208,22 @@ async function logout(io: Io, profile: string, dryRun: boolean): Promise<number>
   }
   let problem = "";
   const client = new Client(context(io), store);
-  let actedOn = client.signin;
   try {
     await client.logout();
-    actedOn = client.signin;
   } catch (e) {
     if (e instanceof SignInRequired) {
-      // Already revoked or ended: there is nothing left to revoke.
+      // Already revoked, ended or replaced by a new login: there is nothing of this sign-in left to revoke.
     } else if (e instanceof ApiError || e instanceof NetworkError) {
       problem = e.message;
-      actedOn = client.signin;
     } else {
       throw e;
     }
   }
+  // Revoking ends the whole sign-in, so whichever rotation of it is saved now goes; a new login made meanwhile stays.
   const lock = await waitForLock(refreshLockPath(io.env, profile), io.hostname, SIGNIN_LOCK_WAIT_MS);
   try {
     const current = store.read();
-    if (current?.signin && sameSignIn(current.signin, actedOn)) store.write({ server: current.server, signin: null });
+    if (current?.signin && sameLineage(current.signin.lineage, client.lineage)) store.write({ server: current.server, signin: null });
   } finally {
     lock.release();
   }
