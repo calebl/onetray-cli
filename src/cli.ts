@@ -201,7 +201,7 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
       };
       return failed(Object.hasOwn(why, poll.status) ? why[poll.status]! : clean(poll.status));
     }
-    if (failing) return failed(`the server was still ${answer(failing)} when the code's ${minutes} minutes ran out`);
+    if (failing) return failed(`the last poll found the server ${answer(failing)}; no approval arrived within the code's ${minutes} minutes`);
     if (seen) return failed(`no approval arrived within the code's ${minutes} minutes (earlier the server was ${answer(seen)})`);
     return failed(`no approval arrived within the code's ${minutes} minutes`);
   } finally {
