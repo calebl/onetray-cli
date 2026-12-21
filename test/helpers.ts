@@ -27,8 +27,20 @@ export interface Result {
   err: string;
 }
 
-/** Run the CLI in-process. Sleeps (device-login polling) return at once. */
-export async function run(args: string[], env: Env, signal?: AbortSignal, deliver?: (s: string) => Promise<void>): Promise<Result> {
+/** A clock whose sleeps return at once and move its time forward, so a test can wait out a device code. */
+export function virtualClock(): { now(): number; sleep(ms: number): Promise<void> } {
+  let t = Date.now();
+  return { now: () => t, sleep: async (ms) => void (t += ms) };
+}
+
+/** Run the CLI in-process. Sleeps (device-login polling) return at once; `clock` also makes them pass time. */
+export async function run(
+  args: string[],
+  env: Env,
+  signal?: AbortSignal,
+  deliver?: (s: string) => Promise<void>,
+  clock?: { now(): number; sleep(ms: number): Promise<void> },
+): Promise<Result> {
   let out = "";
   let err = "";
   const code = await main(args, {
@@ -37,8 +49,8 @@ export async function run(args: string[], env: Env, signal?: AbortSignal, delive
     err: (s) => (err += s),
     deliver: deliver ?? (async (s) => void (out += s)),
     hostname: HOST,
-    now: () => Date.now(),
-    sleep: async () => {},
+    now: clock?.now ?? (() => Date.now()),
+    sleep: clock?.sleep ?? (async () => {}),
     signal: signal ?? new AbortController().signal,
   });
   return { code, out, err };

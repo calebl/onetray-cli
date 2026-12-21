@@ -13,11 +13,11 @@ refresh token, and can be revoked from the Accounts page at any time.
 Node.js 22.12 or newer is required. There are no runtime dependencies.
 
 ```sh
-npm install -g github:calebl/onetray-cli
+npm install -g onetray-cli
 onetray --version
 ```
 
-Or from a checkout:
+Or from source:
 
 ```sh
 git clone https://github.com/calebl/onetray-cli.git

@@ -151,13 +151,26 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
     const ctx = context(io);
     const start = await startDevice(ctx, server, label);
     io.out(`To sign in, open ${clean(start.verification_uri)} and enter the code ${clean(start.user_code)}\n`);
-    io.out(`Waiting for approval (the code works for ${Math.round(start.expires_in / 60)} minutes)...\n`);
+    const minutes = Math.round(start.expires_in / 60);
+    io.out(`Waiting for approval (the code works for ${minutes} minutes)...\n`);
     let interval = start.interval * 1000;
     const deadline = io.now() + start.expires_in * 1000;
     let lastProblem = "";
-    while (io.now() < deadline) {
-      await io.sleep(interval, io.signal);
+    // The last poll error: `failing` while polls still fail, `seen` once any has. Each ending names it.
+    let failing: ApiError | NetworkError | undefined;
+    let seen: ApiError | NetworkError | undefined;
+    const answer = (e: ApiError | NetworkError) =>
+      e instanceof ApiError ? `answering ${e.status}${e.code ? ` ${clean(e.code)}` : ""}` : `unreachable (${e.message})`;
+    const failed = (reason: string) => {
+      io.err(`login failed: ${reason}; run "onetray login" to try again\n`);
+      return 1;
+    };
+    while (true) {
+      const remaining = deadline - io.now();
+      if (remaining <= 0) break;
+      await io.sleep(Math.min(interval, remaining), io.signal);
       if (io.signal.aborted) return 130;
+      if (io.now() >= deadline) break;
       let poll;
       try {
         poll = await pollDevice(ctx, server, start.device_code);
@@ -165,9 +178,11 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
         if (!(e instanceof NetworkError || (e instanceof ApiError && (e.status === 429 || e.status >= 500)))) throw e;
         if (e.message !== lastProblem) io.err(`${e.message}; still waiting\n`);
         lastProblem = e.message;
+        failing = seen = e;
         if (e instanceof ApiError && e.retryAfterSeconds) interval = Math.max(interval, e.retryAfterSeconds * 1000);
         continue;
       }
+      failing = undefined;
       if (poll.status === "issued" && "tokens" in poll) {
         store.write({ server, signin: signInFrom(poll.tokens, label, io.now(), { server, token_id: poll.tokens.token_id }) });
         io.out(`Signed in as ${clean(poll.tokens.user.email)} on ${server} (profile "${profile}")\n`);
@@ -178,17 +193,17 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
         interval += 5000;
         continue;
       }
+      const earlier = seen ? ` (earlier the server was ${answer(seen)})` : "";
       const why: Record<string, string> = {
         access_denied: "the sign-in was denied",
-        expired_token: "the code expired before it was approved",
+        expired_token: `the server says the code expired before it was approved${earlier}`,
         invalid_grant: "the server no longer knows this login",
       };
-      const reason = Object.hasOwn(why, poll.status) ? why[poll.status]! : clean(poll.status);
-      io.err(`login failed: ${reason}; run "onetray login" to try again\n`);
-      return 1;
+      return failed(Object.hasOwn(why, poll.status) ? why[poll.status]! : clean(poll.status));
     }
-    io.err(`login failed: the code expired before it was approved; run "onetray login" to try again\n`);
-    return 1;
+    if (failing) return failed(`the last poll found the server ${answer(failing)}; no approval arrived within the code's ${minutes} minutes`);
+    if (seen) return failed(`no approval arrived within the code's ${minutes} minutes (earlier the server was ${answer(seen)})`);
+    return failed(`no approval arrived within the code's ${minutes} minutes`);
   } finally {
     lock.release();
   }

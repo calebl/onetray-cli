@@ -8,7 +8,7 @@ import { acquireLock } from "../src/files.js";
 import { profilePath, refreshLockPath } from "../src/paths.js";
 import { type Profile, ProfileStore } from "../src/profile.js";
 import { FakeServer, type User } from "./fake-server.js";
-import { HOST, login, readProfile, run, type Sandbox, sandbox, writeProfile } from "./helpers.js";
+import { HOST, login, readProfile, run, type Sandbox, sandbox, virtualClock, writeProfile } from "./helpers.js";
 
 let server: FakeServer;
 let box: Sandbox;
@@ -124,6 +124,104 @@ describe("login", () => {
     assert.equal(r.code, 1);
     assert.match(r.err, /denied/);
     assert.equal(new ProfileStore(box.env, "default").read(), null);
+  });
+
+  describe("ends a login that is never approved with what actually happened", () => {
+    const failPolls = (n: number, status: number, body: Record<string, unknown>) => {
+      for (let i = 0; i < n; i++) server.inject.push({ path: "/cli/v1/device/token", status, body });
+    };
+
+    it("says when the code's time ran out locally", async () => {
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
+      assert.equal(r.code, 1);
+      assert.match(r.err, /login failed: no approval arrived within the code's 10 minutes; run "onetray login"/);
+      assert.doesNotMatch(r.err, /expired|server/);
+      assert.equal(server.callsTo("/cli/v1/device/token").length, 119);
+      assert.equal(new ProfileStore(box.env, "default").read(), null);
+    });
+
+    it("says when the server reports the code expired", async () => {
+      failPolls(1, 400, { error: "expired_token" });
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
+      assert.equal(r.code, 1);
+      assert.match(r.err, /login failed: the server says the code expired before it was approved; run "onetray login"/);
+      assert.equal(server.callsTo("/cli/v1/device/token").length, 1);
+    });
+
+    it("names the error returned by the last poll", async () => {
+      failPolls(200, 500, { error: "internal_error" });
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
+      assert.equal(r.code, 1);
+      assert.match(r.err, /login failed: the last poll found the server answering 500 internal_error; no approval arrived within the code's 10 minutes/);
+      assert.doesNotMatch(r.err, /expired/);
+      assert.equal(r.err.match(/still waiting/g)?.length, 1, "the repeated error is reported once while waiting");
+    });
+
+    it("names the latest error without claiming it was continuous", async () => {
+      for (let i = 0; i < 100; i++) {
+        failPolls(1, 500, { error: "internal_error" });
+        failPolls(1, 503, { error: "unavailable" });
+      }
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
+      assert.equal(r.code, 1);
+      assert.match(r.err, /login failed: the last poll found the server answering 500 internal_error; no approval arrived within the code's 10 minutes/);
+      assert.doesNotMatch(r.err, /kept|still answering/);
+    });
+
+    it("names a refusal returned by the last poll", async () => {
+      failPolls(200, 429, { error: "rate_limited" });
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
+      assert.equal(r.code, 1);
+      assert.match(r.err, /login failed: the last poll found the server answering 429 rate_limited; no approval arrived within the code's 10 minutes/);
+    });
+
+    it("does not sleep or poll past the deadline after Retry-After", async () => {
+      server.inject.push({
+        path: "/cli/v1/device/token",
+        status: 429,
+        body: { error: "rate_limited" },
+        headers: { "retry-after": "3600" },
+      });
+      failPolls(1, 500, { error: "polled_after_deadline" });
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
+      assert.equal(r.code, 1);
+      assert.match(r.err, /login failed: the last poll found the server answering 429 rate_limited; no approval arrived within the code's 10 minutes/);
+      assert.doesNotMatch(r.err, /still answering|when the code/);
+      assert.equal(server.callsTo("/cli/v1/device/token").length, 1);
+    });
+
+    it("says when the server could not be reached until the code ran out", async () => {
+      const clock = virtualClock();
+      const sleep = clock.sleep;
+      let stopped = false;
+      // Stop the server once the device login has started, so every poll fails to connect.
+      clock.sleep = async (ms) => {
+        if (!stopped) await server.stop();
+        stopped = true;
+        await sleep(ms);
+      };
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, clock);
+      assert.equal(r.code, 1);
+      assert.match(r.err, /login failed: the last poll found the server unreachable \(could not reach http:\/\/127\.0\.0\.1:\d+: .+\); no approval arrived within the code's 10 minutes/);
+    });
+
+    it("mentions an earlier error when the server recovered but no approval came", async () => {
+      failPolls(3, 503, { error: "unavailable" });
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
+      assert.equal(r.code, 1);
+      assert.match(r.err, /login failed: no approval arrived within the code's 10 minutes \(earlier the server was answering 503 unavailable\)/);
+    });
+
+    it("mentions an earlier error when the server then reports the code expired", async () => {
+      failPolls(2, 500, { error: "internal_error" });
+      failPolls(1, 400, { error: "expired_token" });
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
+      assert.equal(r.code, 1);
+      assert.match(
+        r.err,
+        /login failed: the server says the code expired before it was approved \(earlier the server was answering 500 internal_error\)/,
+      );
+    });
   });
 
   it("refuses plain http to another host before sending anything", async () => {
