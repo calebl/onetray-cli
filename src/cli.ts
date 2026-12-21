@@ -165,9 +165,12 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
       io.err(`login failed: ${reason}; run "onetray login" to try again\n`);
       return 1;
     };
-    while (io.now() < deadline) {
-      await io.sleep(interval, io.signal);
+    while (true) {
+      const remaining = deadline - io.now();
+      if (remaining <= 0) break;
+      await io.sleep(Math.min(interval, remaining), io.signal);
       if (io.signal.aborted) return 130;
+      if (io.now() >= deadline) break;
       let poll;
       try {
         poll = await pollDevice(ctx, server, start.device_code);
@@ -198,10 +201,7 @@ async function login(io: Io, profile: string, values: Record<string, string | bo
       };
       return failed(Object.hasOwn(why, poll.status) ? why[poll.status]! : clean(poll.status));
     }
-    if (failing) {
-      const kept = failing instanceof ApiError ? answer(failing) : `being ${answer(failing)}`;
-      return failed(`the server kept ${kept} until the code's ${minutes} minutes ran out`);
-    }
+    if (failing) return failed(`the server was still ${answer(failing)} when the code's ${minutes} minutes ran out`);
     if (seen) return failed(`no approval arrived within the code's ${minutes} minutes (earlier the server was ${answer(seen)})`);
     return failed(`no approval arrived within the code's ${minutes} minutes`);
   } finally {

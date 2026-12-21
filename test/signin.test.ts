@@ -136,7 +136,7 @@ describe("login", () => {
       assert.equal(r.code, 1);
       assert.match(r.err, /login failed: no approval arrived within the code's 10 minutes; run "onetray login"/);
       assert.doesNotMatch(r.err, /expired|server/);
-      assert.equal(server.callsTo("/cli/v1/device/token").length, 120);
+      assert.equal(server.callsTo("/cli/v1/device/token").length, 119);
       assert.equal(new ProfileStore(box.env, "default").read(), null);
     });
 
@@ -148,20 +148,45 @@ describe("login", () => {
       assert.equal(server.callsTo("/cli/v1/device/token").length, 1);
     });
 
-    it("names the error the server kept answering until the code ran out", async () => {
+    it("names the error the server was still answering when the code ran out", async () => {
       failPolls(200, 500, { error: "internal_error" });
       const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
       assert.equal(r.code, 1);
-      assert.match(r.err, /login failed: the server kept answering 500 internal_error until the code's 10 minutes ran out/);
+      assert.match(r.err, /login failed: the server was still answering 500 internal_error when the code's 10 minutes ran out/);
       assert.doesNotMatch(r.err, /expired|no approval/);
       assert.equal(r.err.match(/still waiting/g)?.length, 1, "the repeated error is reported once while waiting");
     });
 
-    it("names a refusal the server kept answering", async () => {
+    it("names the latest error without claiming it was continuous", async () => {
+      for (let i = 0; i < 100; i++) {
+        failPolls(1, 500, { error: "internal_error" });
+        failPolls(1, 503, { error: "unavailable" });
+      }
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
+      assert.equal(r.code, 1);
+      assert.match(r.err, /login failed: the server was still answering 500 internal_error when the code's 10 minutes ran out/);
+      assert.doesNotMatch(r.err, /kept/);
+    });
+
+    it("names a refusal the server was still answering", async () => {
       failPolls(200, 429, { error: "rate_limited" });
       const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
       assert.equal(r.code, 1);
-      assert.match(r.err, /login failed: the server kept answering 429 rate_limited until the code's 10 minutes ran out/);
+      assert.match(r.err, /login failed: the server was still answering 429 rate_limited when the code's 10 minutes ran out/);
+    });
+
+    it("does not sleep or poll past the deadline after Retry-After", async () => {
+      server.inject.push({
+        path: "/cli/v1/device/token",
+        status: 429,
+        body: { error: "rate_limited" },
+        headers: { "retry-after": "3600" },
+      });
+      failPolls(1, 500, { error: "polled_after_deadline" });
+      const r = await run(["login", "--server", server.url], box.env, undefined, undefined, virtualClock());
+      assert.equal(r.code, 1);
+      assert.match(r.err, /login failed: the server was still answering 429 rate_limited when the code's 10 minutes ran out/);
+      assert.equal(server.callsTo("/cli/v1/device/token").length, 1);
     });
 
     it("says when the server could not be reached until the code ran out", async () => {
@@ -176,7 +201,7 @@ describe("login", () => {
       };
       const r = await run(["login", "--server", server.url], box.env, undefined, undefined, clock);
       assert.equal(r.code, 1);
-      assert.match(r.err, /login failed: the server kept being unreachable \(could not reach http:\/\/127\.0\.0\.1:\d+: .+\) until the code's 10 minutes ran out/);
+      assert.match(r.err, /login failed: the server was still unreachable \(could not reach http:\/\/127\.0\.0\.1:\d+: .+\) when the code's 10 minutes ran out/);
     });
 
     it("mentions an earlier error when the server recovered but no approval came", async () => {
