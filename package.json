@@ -4,6 +4,18 @@
   "description": "Command-line client for onetray: sign in with a device code and follow your tray from a terminal.",
   "license": "MIT",
   "type": "module",
+  "keywords": [
+    "onetray",
+    "cli"
+  ],
+  "homepage": "https://github.com/calebl/onetray-cli#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/calebl/onetray-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/calebl/onetray-cli/issues"
+  },
   "bin": {
     "onetray": "dist/src/main.js"
   },
@@ -14,10 +26,12 @@
     "node": ">=22.12.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test \"dist/test/**/*.test.js\"",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "prepublishOnly": "npm test"
   },
   "devDependencies": {
     "@types/node": "22.20.7",
